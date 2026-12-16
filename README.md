@@ -1,0 +1,205 @@
+# opencode-counsel
+
+Let a fast OpenCode executor ask a second model for advice or an independent
+review of its Git changes. Counsel uses OpenCode's configured providers. The
+advisor replies with text and its child session has tools blocked.
+
+Requires **OpenCode V2.5.1 or a compatible V2.5 release** and Git on the server
+for reviews. Bun is used for development and packaging.
+
+## Install
+
+**npm** (after the package is published):
+
+```sh
+opencode plugin add opencode-counsel@0.1.0
+```
+
+For just one project, add `"plugins": ["opencode-counsel@0.1.0"]` to its
+`opencode.json(c)`. OpenCode installs the package and loads its server and TUI
+entrypoints. Both commands are registered by the plugin.
+
+**GitHub** (requires access to the repository):
+
+```sh
+git clone https://github.com/devbalafini/opencode-counsel.git
+cd opencode-counsel
+bun install --frozen-lockfile
+bun run build
+```
+
+Add the clone's directory to the consumer's `opencode.json(c)`, e.g.
+`"plugins": ["../opencode-counsel"]`. OpenCode local plugin paths resolve from
+the config file containing the entry.
+
+**Local development with `bun link`:** after building, run `bun link` in the
+clone. Run `bun link opencode-counsel` in the consumer project and set
+`"plugins": ["./node_modules/opencode-counsel"]` there. Rebuild after source
+edits. If OpenCode has already loaded the old local bundle, use `/reload`;
+local dependency changes may require reloading the service.
+
+Use `/connect` to authenticate the executor and advisor providers. The
+[example OpenCode config](examples/opencode.json) selects DeepSeek V4 Flash
+from DeepSeek. Copy [example Counsel config](examples/counsel.json) to
+`.opencode/counsel.json` to select GLM-5.2 from OpenCode Go with Claude Sonnet
+4.6 from Anthropic as failover. Confirm availability for your accounts with
+`opencode models`. The example schema path assumes a local npm/Bun install;
+replace it with the clone's `counsel.schema.json` path for a source install.
+
+## Usage
+
+| Command | What it does |
+| --- | --- |
+| `/advisor` | Show status; in the TUI, optionally open the searchable model picker. |
+| `/advisor status` | Show models, quota, reported usage, and config sources. |
+| `/advisor anthropic/claude-sonnet-4-6` | Set the primary advisor and keep configured fallback models. |
+| `/advisor on` / `/advisor off` | Enable or disable consultations immediately. |
+| `/advisor-review focus on retry behavior` | Ask the executor to review the working tree, fix verified findings, and summarize. |
+
+The `/advisor` settings apply to the current OpenCode location until its plugin
+instance reloads. For persistent settings, edit a config file.
+
+| Tool | Example arguments |
+| --- | --- |
+| `ask_advisor` | `{"kind":"stuck","question":"Why do concurrent retries lose this update?","context":"The second write wins after rollback."}` |
+| `advisor_review` | `{"scope":"branch","base":"origin/main","focus":"Compatibility","notes":"Old clients still send an empty field."}` |
+| `advisor_status` | `{}` |
+
+`working-tree` covers final tracked changes relative to `HEAD` and untracked,
+non-ignored files. `staged` covers the index. `branch` covers committed changes
+from the merge base; it defaults to `origin/HEAD` or `main`. `files` limits the
+working-tree patch to literal repository-relative filenames. Empty reviews
+are returned locally. The advisor reports a verdict, severity-ranked findings
+with locations and fixes, missing tests, and risks. Fix verified blockers and
+majors before finishing; re-review at most once.
+
+### Executor instructions
+
+Paste [examples/AGENTS.md](examples/AGENTS.md) into your project's `AGENTS.md`
+to make calling the advisor part of the executor's workflow.
+
+## Config
+
+Per key, OpenCode plugin `options` override `.opencode/counsel.json`, which
+overrides `~/.config/opencode/counsel.json` (or
+`$XDG_CONFIG_HOME/opencode/counsel.json`) and then defaults. Files are read
+when used, so edits take effect on the next request. Use the
+[JSON Schema](counsel.schema.json) for editor validation.
+
+```jsonc
+{
+  "plugins": [
+    { "package": "opencode-counsel", "options": { "maxCallsPerSession": 8 } }
+  ]
+}
+```
+
+`/advisor` changes override the corresponding settings in memory.
+`COUNSEL_ADVISOR_MODEL` prepends a primary model to the resulting list; unset it
+to have the picker choose the effective primary. Invalid JSON and rejected
+keys are reported in the server log and `/advisor status`. A malformed
+`provider/model` value is an actionable call error. An unavailable catalog
+model can also fail at call time. Neither prevents the plugin from loading.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `advisorModels` | `["opencode-go/glm-5.2"]` | String or ordered list; first `/` separates provider from model. Failover tries authentication, rate-limit, timeout and provider 5xx errors. |
+| `maxCallsPerSession` | `20` | Successful advice and review calls combined. `0` blocks all calls. |
+| `maxReviewsPerSession` | `10` | Successful reviews within the total above. `0` blocks reviews. |
+| `cooldownSeconds` | `5` | Delay after a successful call before either tool can call the advisor again. |
+| `timeoutSeconds` | `90` | Timeout for preparation and for each model attempt. |
+| `maxCostPerSession` | unset | USD cutoff before starting another attempt; a final attempt can exceed it. Failed or interrupted requests may not have complete SDK usage. |
+| `transcriptCharBudget` | `24000` | Packed transcript, including pinned first/latest user messages and recent plan or todo state. Errors have priority when space is tight. |
+| `diffCharBudget` | `60000` | Overall patch character limit. |
+| `perFileDiffCharBudget` | `12000` | Character limit for each file patch. |
+| `redact` | `true` | Scrub recognizable key formats, bearer tokens, private keys, dotenv assignments and known values from checkout-root `.env*` files. |
+| `redactPatterns` | `[]` | Extra JavaScript regular expressions, matched globally against outbound text. |
+| `ignoreGlobs` | `[]` | Exclude paths from diffs and attributable tool output. Private paths and common vendor, generated, binary, and lock files are also excluded from review. |
+| `stuckNudge.enabled` | `true` | Suggest using Counsel when tool failures or edits repeat. This never starts inference. |
+| `stuckNudge.repeatedFailures` | `3` | Number of recent matching failures or same-file edits before a nudge; at most once per ten observed tool calls. |
+| `injectReminder` | `false` | Add a short executor system reminder. |
+| `showAdvisorThinking` | `false` | Append reasoning if that provider exposes it as text. |
+| `disabled` | `false` | Disable advisor inference, reminders, and nudges. |
+
+The selected provider receives the redacted, packed task context and review
+diff. Redaction is pattern-based: secrets or ignored content pasted into free
+text without attributable paths may escape filtering. Session quotas and usage
+reset when the plugin unloads or the session is archived, deleted, or moved.
+OpenCode V2.5.1 can also show its native `advisor` child-completion notice in
+the executor session alongside the tool result.
+
+## Verify and package
+
+```sh
+bun install --frozen-lockfile
+bun run typecheck
+bun test
+bun run build
+npm pack --dry-run
+```
+
+Manual smoke checklist (use a disposable repo and test credentials):
+
+1. Launch OpenCode V2.5.1 in the consumer. Open `/advisor`, check status and
+   pick a different configured model. Test a direct model ID and `on`/`off`.
+   Confirm status changes without using an advisor call.
+2. Ask the executor to explicitly call `ask_advisor`. Confirm the expected model
+   answers, the child is removed, and quota and available usage are reported.
+3. Stage changes, leave other changes unstaged, and add a lockfile, binary, and
+   `.env` file. Run `/advisor-review`. Verify the verdict, locations and fixes.
+   Repeat using `staged`, `branch`, and `files`. Confirm excluded files are absent.
+4. Make the primary provider return a 429 or time out. Confirm failover and
+   child removal. Cancel a consultation and check that it consumes no quota.
+5. Set the call budget to one and trigger two requests in the same session.
+   Confirm the second is blocked. Edit the side file and verify the change is
+   picked up. Add a misspelled key and check the status warning.
+6. Repeat a failing test command. Confirm one nudge, no advisor usage, and
+   that turning off the nudge or the plugin takes effect immediately.
+
+## Source tree
+
+```text
+.
+├── .gitignore
+├── ARCHITECTURE.md
+├── CHANGELOG.md
+├── LICENSE
+├── README.md
+├── bun.lock
+├── counsel.schema.json
+├── examples/
+│   ├── AGENTS.md
+│   ├── counsel.json
+│   └── opencode.json
+├── package.json
+├── scripts/build.ts
+├── src/
+│   ├── adapter-v2/
+│   │   ├── advisor.ts
+│   │   ├── git.ts
+│   │   ├── plugin.ts
+│   │   ├── rpc.ts
+│   │   ├── settings.ts
+│   │   ├── transcript.ts
+│   │   └── tui.ts
+│   └── core/
+│       ├── config.ts
+│       ├── context.ts
+│       ├── diff.ts
+│       ├── privacy.ts
+│       ├── prompts.ts
+│       ├── quota.ts
+│       └── stuck.ts
+├── test/
+│   ├── core.test.ts
+│   └── integration.test.ts
+└── tsconfig.json
+```
+
+## Credits
+
+Inspired by [Claude Code's advisor tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool),
+[yuk1ty/oc-advisor](https://github.com/yuk1ty/oc-advisor) (V1 child sessions and
+quota reservations), and [sabbaghpierre/opencode-advisor](https://github.com/sabbaghpierre/opencode-advisor)
+(V2 model picker, config precedence and failover). Counsel is an original
+implementation.

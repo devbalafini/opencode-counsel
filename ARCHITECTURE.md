@@ -1,0 +1,37 @@
+# Architecture
+
+`src/core` contains pure configuration, model parsing, redaction, context and
+diff packing, review formatting, quota transitions, and loop detection.
+`src/adapter-v2` reads the location's config, maps OpenCode's transcript into
+entries, collects Git patches, and binds the V2 tools, commands, hooks, and RPC.
+The Bun build emits one server bundle (`dist/plugin.js`) and the separate
+`dist/tui.js` entrypoint required by OpenCode for client-side commands.
+
+## Consultation
+
+1. Reserve one in-flight slot per executor session. Read its context and, for a
+   review, get a Git patch using literal argv and a verified base revision.
+   Redact source text before packing it.
+2. Reserve a V2 child ID, register it in memory, then create the child with an
+   explicit parent, model, durable marker, and wildcard tool denial. Submit a
+   placeholder; the `context` hook replaces assembled messages and system
+   instructions with Counsel's isolated payload and clears tools. A
+   `tool.execute.before` hook rejects executions in guarded children. Auxiliary
+   title, compaction, and retry hooks suppress extra advisor requests.
+3. Wait for the prompt to run and read the assistant message, including recorded
+   tokens and cost. Validate review JSON before formatting it. On transient
+   provider failures, delete that child and try the next model. The tool's signal
+   cancels the attempt. Deletion runs in `finally` without the interrupted
+   signal. A child whose removal failed stays guarded; its durable marker blocks
+   Counsel calls after reload as well.
+4. Commit quota only for usable replies; otherwise refund the reservation.
+   Reported failed-attempt spend is still counted. Clear session state on
+   archive, deletion, move, and plugin unload.
+
+## Controls
+
+Both the server command and TUI RPC write in-memory location overrides. The
+TUI's OpenCode model inventory powers its picker. Side files are read on use;
+runtime overrides survive side-file edits for their respective keys. The
+stuck detector uses a bounded history of tool results and only adds feedback.
+Advisor tools never get called by a hook.

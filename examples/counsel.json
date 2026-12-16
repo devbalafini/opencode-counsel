@@ -1,0 +1,9 @@
+{
+  "$schema": "../node_modules/opencode-counsel/counsel.schema.json",
+  "advisorModels": ["opencode-go/glm-5.2", "anthropic/claude-sonnet-4-6"],
+  "maxCallsPerSession": 20,
+  "maxReviewsPerSession": 10,
+  "ignoreGlobs": ["internal/fixtures/sensitive/**"],
+  "stuckNudge": { "enabled": true, "repeatedFailures": 3 },
+  "injectReminder": false
+}
