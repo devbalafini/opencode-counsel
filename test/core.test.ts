@@ -1,0 +1,128 @@
+import { describe, expect, test } from "bun:test";
+import { parseModel, resolveConfig } from "../src/core/config";
+import { clip, packContext } from "../src/core/context";
+import { packDiff, reviewPatch, reviewPaths } from "../src/core/diff";
+import { ignorePaths, makeRedactor } from "../src/core/privacy";
+import { adviceKinds, formatReview, systemPrompt } from "../src/core/prompts";
+import { acquire, emptyUsage, settle } from "../src/core/quota";
+import { detectLoop, emptyLoop } from "../src/core/stuck";
+
+test("model IDs split only on the first slash; malformed IDs are deferred to the call", () => {
+  expect(parseModel("router/org/model")).toEqual({ providerID: "router", id: "org/model" });
+  expect(() => parseModel("provider/")).toThrow("provider/model");
+  expect(resolveConfig([{ source: "options", value: { advisorModels: "bad-model" } }]).config.advisorModels)
+    .toEqual(["bad-model"]);
+});
+
+test("config keeps valid lower-priority values and reports rejected keys", () => {
+  const resolved = resolveConfig([
+    { source: "global", value: { cooldownSeconds: 8, stuckNudge: { enabled: false }, disabled: true } },
+    { source: "project", value: { cooldownSeconds: -1, redactPatterns: ["["], unknown: 1 } },
+    { source: "options", value: { stuckNudge: { repeatedFailures: 5, typo: true }, disabled: false } },
+  ]);
+  expect(resolved.config).toMatchObject({ cooldownSeconds: 8, disabled: false, stuckNudge: { enabled: false, repeatedFailures: 5 } });
+  expect(resolved.sources.get("cooldownSeconds")).toBe("global");
+  expect(resolved.warnings).toHaveLength(4);
+  expect(resolved.warnings.join(" ")).toContain('stuckNudge."typo"');
+});
+
+test("redacts real-shaped synthetic secrets, dotenv values and custom patterns", () => {
+  const redact = makeRedactor(true, ["custom-[a-z]+"], ["known-value", "a=b"]);
+  const input = [
+    "Authorization: Bearer abc.def", "ghp_123456789012", "sk-proj-123456789012",
+    "+MY_VAR=dotenv-value", "api_key: \"a quoted value\"", "custom-hide",
+    "-----BEGIN PRIVATE KEY-----\nSECRET-BODY\n-----END PRIVATE KEY-----", "known-value a=b",
+  ].join("\n");
+  const output = redact(input);
+  for (const secret of ["abc.def", "123456789012", "dotenv-value", "quoted value", "custom-hide", "SECRET-BODY", "known-value", "a=b"]) {
+    expect(output).not.toContain(secret);
+  }
+  expect(makeRedactor(false, [])(input)).toBe(input);
+});
+
+test("review path filters cover ignored, binary, dependency and generated files", () => {
+  const ignored = ignorePaths(["private/**"], true);
+  for (const path of ["sub/.env.local", "src\\vendor\\data.js", "dist/output.js", "package-lock.json", "src/a.generated.ts", "private/a.ts"]) {
+    expect(ignored(path)).toBe(true);
+  }
+  expect(ignored("src/util.ts")).toBe(false);
+  expect(reviewPaths(["./src/a.ts", "src\\a.ts"])).toEqual(["src/a.ts"]);
+  expect(() => reviewPaths(["../outside"])).toThrow("within");
+  expect(reviewPatch("diff --git a/a b/a\nBinary files a/a and b/a differ\n", 128, String)).toBe("");
+  expect(packDiff(["x".repeat(150), "y".repeat(150)], 128)).toHaveLength(128);
+});
+
+test("bounded context pins task/latest/plan, prioritizes old errors and redacts before clipping", () => {
+  const transcript = packContext([
+    { role: "user", text: "the original task" },
+    { role: "error", text: "old error needs attention" },
+    { role: "tool", text: "old".repeat(1_000) },
+    { role: "plan", text: "step one" },
+    { role: "user", text: "the latest clarification" },
+    { role: "tool", text: `HEAD ${"x".repeat(2_000)} hidden-value TAIL` },
+  ], 900, makeRedactor(true, ["hidden-value"]));
+  for (const required of ["the original task", "old error", "step one", "the latest clarification", "HEAD", "TAIL", "[truncated "]) {
+    expect(transcript).toContain(required);
+  }
+  expect(transcript).not.toContain("hidden-value");
+  expect(transcript.length).toBeLessThanOrEqual(900);
+  expect(clip(`head${"x".repeat(40)}tail`, 30)).toMatch(/^head.*\[truncated \d+ chars\].*tail$/);
+});
+
+test("quota reserves atomically, refunds without cooldown, and counts reviews inside the call budget", () => {
+  const { config } = resolveConfig([{ source: "test", value: { maxCallsPerSession: 2, maxReviewsPerSession: 1 } }]);
+  const pending = acquire(emptyUsage, config, true, 100);
+  expect(() => acquire(pending, config, false, 100)).toThrow("already in progress");
+  const refunded = settle(pending, true, false, 100);
+  const review = settle(acquire(refunded, config, true, 100), true, true, 100);
+  expect(() => acquire(review, config, false, 101)).toThrow("cooldown");
+  expect(() => acquire(review, config, true, 5_100)).toThrow("review budget");
+  const spent = settle(acquire(review, config, false, 5_100), false, true, 5_100);
+  expect(() => acquire(spent, config, false, 10_100)).toThrow("call budget");
+  expect(() => acquire({ ...emptyUsage, cost: 1 }, { ...config, maxCostPerSession: 1 }, false, 100)).toThrow("cost budget");
+});
+
+describe("stuck detection", () => {
+  test("successful verification clears prior edits", () => {
+    const edit = { tool: "edit", edit: true, path: "src/file.ts" };
+    let state = detectLoop(emptyLoop, edit, 3).state;
+    state = detectLoop(state, edit, 3).state;
+    state = detectLoop(state, { tool: "bash", command: "bun test", verified: true }, 3).state;
+    expect(detectLoop(state, edit, 3).nudge).toBe(false);
+  });
+  for (const steps of [
+    [{ tool: "read", error: "permission" }, { tool: "read", error: "ENOENT" }, { tool: "read", error: "timeout" }],
+    [10, 12, 19].map((line) => ({ tool: "bash", command: "bun test", error: `error at line ${line}` })),
+    [1, 2, 3].map(() => ({ tool: "edit", edit: true, path: "src/file.ts" })),
+  ]) {
+    test(`nudges for repeated ${steps[0]?.tool} and respects a ten-step gap`, () => {
+      let state = emptyLoop;
+      for (const [index, step] of steps.entries()) {
+        const result = detectLoop(state, step, 3);
+        expect(result.nudge).toBe(index === 2);
+        state = result.state;
+      }
+      const step = steps.at(-1)!;
+      for (let index = 1; index <= 10; index++) {
+        const result = detectLoop(state, step, 3);
+        expect(result.nudge).toBe(index === 10);
+        state = result.state;
+      }
+    });
+  }
+});
+
+test("prompts are kind-specific and reviews validate verdict and line ranges", () => {
+  expect(new Set(adviceKinds.map(systemPrompt)).size).toBe(4);
+  expect(systemPrompt("review")).toContain("Return only JSON");
+  const review = {
+    verdict: "changes-requested",
+    findings: [{ severity: "major", file: "src/main.ts", startLine: 2, endLine: 4, problem: "Lost updates.", why: "Data can disappear.", fix: "Await the write." }],
+    missingTests: ["Concurrent write"], risks: ["Existing callers"],
+  };
+  const markdown = formatReview(`\`\`\`json\n${JSON.stringify(review)}\n\`\`\``);
+  expect(markdown).toContain("major** src/main.ts:2–4");
+  expect(markdown).toContain("re-review at most once");
+  expect(() => formatReview('{"verdict":"made up"}')).toThrow("invalid review");
+  expect(() => formatReview(JSON.stringify({ ...review, findings: [{ ...review.findings[0], endLine: 1 }] }))).toThrow("invalid review");
+});

@@ -1,0 +1,70 @@
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseEnv } from "node:util";
+import { parseModel, resolveConfig } from "../core/config";
+
+export function settings(directory: string, options: unknown) {
+  let primary: string | undefined;
+  let disabled: boolean | undefined;
+  let lastWarnings = "";
+  const paths = [
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "counsel.json"),
+    join(directory, ".opencode", "counsel.json"),
+  ];
+  function read() {
+    const warnings: string[] = [];
+    const files = paths.flatMap((source) => {
+      try {
+        return [{ source, value: JSON.parse(readFileSync(source, "utf8")) as unknown }];
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+          warnings.push(`${source}: ${error instanceof SyntaxError ? "invalid JSON" : "file could not be read"}`);
+        }
+        return [];
+      }
+    });
+    const layers = [...files, { source: "OpenCode plugin options", value: options }];
+    if (disabled !== undefined) layers.push({ source: "/advisor", value: { disabled } });
+    const loaded = resolveConfig(layers);
+    for (const [source, model] of [["/advisor", primary], ["COUNSEL_ADVISOR_MODEL", process.env.COUNSEL_ADVISOR_MODEL]] as const) {
+      if (model === undefined) continue;
+      if (!model.trim()) {
+        warnings.push(`${source}: rejected empty model ID`);
+        continue;
+      }
+      loaded.config.advisorModels = [model, ...loaded.config.advisorModels.filter((item) => item !== model)];
+      loaded.sources.set("advisorModels", source);
+    }
+    loaded.warnings.unshift(...warnings);
+    const message = loaded.warnings.join("\n");
+    if (message && message !== lastWarnings) console.warn(`opencode-counsel:\n${message}`);
+    lastWarnings = message;
+    return loaded;
+  }
+  return {
+    read,
+    command(argument: string) {
+      if (argument === "on" || argument === "off") disabled = argument === "off";
+      else if (argument && argument !== "status") {
+        parseModel(argument);
+        primary = argument;
+      }
+      return read();
+    },
+  };
+}
+
+export function dotenvValues(directory: string): string[] {
+  // shortcut: only checkout-root dotenv files, add explicit redactPatterns for other layouts.
+  let names: string[];
+  try { names = readdirSync(directory); } catch { return []; }
+  return names.filter((name) => /^\.env(?:\.|$)/.test(name)).flatMap((name) => {
+    try {
+      const path = join(directory, name);
+      const stat = lstatSync(path);
+      if (!stat.isFile() || stat.size > 65_536) return [];
+      return Object.values(parseEnv(readFileSync(path, "utf8"))).filter((value): value is string => typeof value === "string");
+    } catch { return []; }
+  });
+}
