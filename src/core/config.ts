@@ -18,7 +18,7 @@ const nudge = z.strictObject({
 
 export const configSchema = z.strictObject({
   $schema: z.string().optional(),
-  advisorModels: z.union([model, z.array(model).min(1).max(16)]).default(["opencode-go/glm-5.2"]),
+  advisorModels: z.union([model, z.array(model).min(1).max(16)]).default(["openai/gpt-6.2-sol"]),
   maxCallsPerSession: integer(0, 10_000, 20),
   maxReviewsPerSession: integer(0, 10_000, 10),
   cooldownSeconds: integer(0, 86_400, 5),
@@ -34,7 +34,7 @@ export const configSchema = z.strictObject({
   ignoreGlobs: patterns.default([]),
   stuckNudge: nudge.default({ enabled: true, repeatedFailures: 3 }),
   injectReminder: z.boolean().default(false),
-  showAdvisorThinking: z.boolean().default(false),
+  showAdvisorThinking: z.boolean().default(false).describe("Accepted for compatibility; OpenCode V2 transient requests do not expose reasoning text."),
   disabled: z.boolean().default(false),
 });
 

@@ -33,17 +33,18 @@ export function packContext(entries: readonly Entry[], budget: number, redact: (
   });
   const errors = lines.filter((line) => line.error);
   const keep = new Map<(typeof lines)[number], string>();
-  let used = 0;
+  const omission = (count: number) => `[${count} older errors omitted: context budget]\n`;
+  const errorBudget = remaining - (errors.length ? omission(errors.length).length : 0);
+  let available = errorBudget;
   for (const line of [...errors].reverse().concat(lines.filter((line) => !line.error).reverse())) {
-    const allowance = line.error ? Math.floor(remaining / Math.max(1, errors.length)) : remaining - used;
-    if (allowance < 32 || used >= remaining) continue;
-    const text = clip(line.text.trimEnd(), Math.min(allowance, remaining - used) - 1) + "\n";
+    const clipped = clip(line.text.trimEnd(), available - 1);
+    if (!clipped) continue;
+    const text = clipped + "\n";
     keep.set(line, text);
-    used += text.length;
+    available -= text.length;
   }
   const errorsOmitted = errors.filter((line) => !keep.has(line)).length;
   const transcript = lines.flatMap((line) => keep.get(line) ?? []).join("");
   if (!errorsOmitted) return prefix + transcript;
-  const note = `[${errorsOmitted} older errors omitted: context budget]\n`;
-  return prefix + note + clip(transcript, remaining - note.length);
+  return prefix + omission(errorsOmitted) + transcript;
 }

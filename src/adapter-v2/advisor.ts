@@ -6,7 +6,7 @@ import { clip, packContext } from "../core/context";
 import { ignorePaths, makeRedactor } from "../core/privacy";
 import { formatReview, systemPrompt, type Kind } from "../core/prompts";
 import { acquire, emptyUsage, settle, type Usage } from "../core/quota";
-import { collectDiff, type ReviewInput } from "./git";
+import { collectDiff, type ReviewInput, type ReviewPermission } from "./git";
 import { dotenvValues, type settings } from "./settings";
 import { transcript } from "./transcript";
 
@@ -15,28 +15,33 @@ type Client = {
   create(input: Parameters<Domain["create"]>[0], options: { signal: AbortSignal }): Promise<{ id: string }>;
   get(input: Parameters<Domain["get"]>[0], options: { signal: AbortSignal }): Promise<{
     metadata?: { [key: string]: unknown }; location: { directory: string };
+    cost?: number; tokens?: TokenUsageInfo;
   }>;
-  prompt(input: Parameters<Domain["prompt"]>[0], options: { signal: AbortSignal }): Promise<unknown>;
-  wait(input: Parameters<Domain["wait"]>[0], options: { signal: AbortSignal }): Promise<unknown>;
+  generate(input: Parameters<Domain["generate"]>[0], options: { signal: AbortSignal }): Promise<{
+    text: string; cost?: number; tokens?: TokenUsageInfo;
+  }>;
   context(input: Parameters<Domain["context"]>[0], options: { signal: AbortSignal }): Promise<readonly SessionMessageInfo[]>;
   remove(input: Parameters<Domain["remove"]>[0]): Promise<unknown>;
 };
 type Request = { kind: Exclude<Kind, "review">; question: string; context?: string }
-  | { kind: "review"; review: ReviewInput };
+  | { kind: "review"; review: ReviewInput; projectDirectory: string; authorize: ReviewPermission };
 const childMarker = "opencode-counsel.child";
 export const guardMessage = "Counsel tools are unavailable in advisor sessions.";
 const failureHelp = "Check `opencode models`, provider sign-in, and the configured advisorModels list.";
 
 function failure(error: unknown) {
-  const record = error && typeof error === "object"
-    ? error as { message?: unknown; status?: number; statusCode?: number; type?: string; name?: string; cause?: unknown }
-    : {};
-  const status = record.status ?? record.statusCode;
-  const text = [record.type, record.name, record.message, String(record.cause ?? "")].join(" ");
+  const record = error as {
+    message?: unknown; status?: number; statusCode?: number; type?: string; name?: string; cause?: unknown; _tag?: string;
+    reason?: { _tag?: string; http?: { status?: number }; code?: string };
+  } | undefined;
+  const status = record?.reason?.http?.status ?? record?.status ?? record?.statusCode;
+  if (record?._tag === "SessionRunnerModel.ModelUnavailableError"
+    || record?.reason?._tag === "SessionRunnerModel.ModelUnavailableError") return "model unavailable";
+  const text = [record?.reason?._tag, record?.reason?.code, record?.type, record?.name, record?.message, String(record?.cause ?? "")].join(" ");
   if (status === 401 || status === 403 || /\b401\b|\b403\b|auth|credential|api key/i.test(text)) return "authentication";
   if (status === 429 || /\b429\b|rate.?limit|too many requests|overloaded/i.test(text)) return "rate limit";
   if (status === 408 || /timeout|timed out|\b408\b/i.test(text)) return "timeout";
-  if ((status !== undefined && status >= 500 && status <= 599) || /\b5\d\d\b|server error|service unavailable/i.test(text)) return "provider unavailable";
+  if ((status !== undefined && status >= 500 && status <= 599) || /\b5\d\d\b|providerinternal|server error|service unavailable/i.test(text)) return "provider unavailable";
   return undefined;
 }
 
@@ -58,8 +63,9 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
   const children = new Map<string, { system: string; text: string; dispatched: boolean }>();
 
   function cleanup(sessionID: string) {
-    sessions.get(sessionID)?.abort.abort();
-    sessions.delete(sessionID);
+    const state = sessions.get(sessionID);
+    if (state?.usage.pending) state.abort.abort();
+    else sessions.delete(sessionID);
   }
 
   function status(sessionID?: string, loaded = configStore.read()): string {
@@ -73,6 +79,7 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
       `${sessionID ? "Session" : "No session"}: ${usage.calls}/${config.maxCallsPerSession} calls · ${usage.reviews}/${config.maxReviewsPerSession} reviews${usage.pending ? " · in progress" : ""}`,
       usageText,
       `Config: ${[...new Set(sources.values())].join(", ") || "defaults"} (models: ${sources.get("advisorModels") ?? "defaults"})`,
+      ...(config.showAdvisorThinking ? ["Warning: OpenCode's transient advisor API does not return reasoning text."] : []),
       ...warnings.map((warning) => `Warning: ${warning}`),
     ].join("\n");
   }
@@ -95,6 +102,7 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
     const signal = AbortSignal.any([toolSignal, state.abort.signal]);
     const directory = info.location.directory;
     let success = false;
+    let dispatched = false;
     try {
       const redact = makeRedactor(config.redact, config.redactPatterns, config.redact ? dotenvValues(directory) : []);
       const preparation = AbortSignal.any([signal, AbortSignal.timeout(config.timeoutSeconds * 1_000)]);
@@ -104,7 +112,7 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
       ), config.transcriptCharBudget, redact);
       const data = isReview
         ? { focus: redact(input.review.focus ?? ""), notes: redact(input.review.notes ?? ""),
-          diff: await collectDiff(directory, input.review, config, redact, preparation) }
+          diff: await collectDiff(directory, input.projectDirectory, input.review, config, redact, preparation, input.authorize) }
         : { question: redact(input.question), context: redact(input.context ?? "") };
       if ("diff" in data && !data.diff) throw new Error("No eligible Git changes in that scope. No advisor was called.");
       const text = JSON.stringify({ request: data, conversation: context });
@@ -119,7 +127,6 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
         children.set(childID, attempt);
         const timeout = AbortSignal.timeout(config.timeoutSeconds * 1_000);
         const attemptSignal = AbortSignal.any([signal, timeout]);
-        let started = false;
         let measured = false;
         let reply: string | undefined;
         try {
@@ -133,29 +140,14 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
             await client.remove({ sessionID: child.id });
             throw new Error("OpenCode did not honor the requested advisor session ID.");
           }
-          // The context hook supplies the real payload after attachment and skill resolution.
-          started = true;
-          await client.prompt({ sessionID: childID, text: "Counsel consultation" }, { signal: attemptSignal });
-          let waitFailure: unknown;
-          try { await client.wait({ sessionID: childID }, { signal: attemptSignal }); }
-          catch (error) { attemptSignal.throwIfAborted(); waitFailure = error; }
-          const messages = await client.context({ sessionID: childID }, { signal: attemptSignal });
-          const replies = messages.filter((message) => message.type === "assistant");
-          for (const message of replies) state.usage = charge(state.usage, message.cost, message.tokens);
+          // The generate hook supplies the payload without admitting a child session turn.
+          const generated = await client.generate({ sessionID: childID, prompt: "Counsel consultation" }, { signal: attemptSignal });
+          state.usage = charge(state.usage, generated.cost, generated.tokens);
           measured = true;
-          const last = replies.at(-1);
-          if (last?.error) throw last.error;
-          if (waitFailure) throw waitFailure;
-          if (!attempt.dispatched || !last || last.content.some((part) => part.type === "tool")) {
-            throw new Error("Advisor-only request could not be verified.");
-          }
-          const response = last.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n").trim();
+          if (!attempt.dispatched) throw new Error("Advisor-only request could not be verified.");
+          const response = generated.text.trim();
           if (!response) throw new Error("Advisor returned no text.");
-          const reasoning = config.showAdvisorThinking
-            ? last.content.flatMap((part) => part.type === "reasoning" ? [part.text] : []).join("\n").trim()
-            : "";
-          reply = `**Advisor: ${redact(model)}**\n\n${isReview ? redact(formatReview(response)) : clip(redact(response), 8_000)}`
-            + (reasoning ? `\n\n**Advisor reasoning:**\n${clip(redact(reasoning), 4_000)}` : "");
+          reply = `**Advisor: ${redact(model)}**\n\n${isReview ? redact(formatReview(response)) : clip(redact(response), 8_000)}`;
         } catch (error) {
           signal.throwIfAborted();
           const retry = timeout.aborted ? "timeout" : failure(error);
@@ -166,12 +158,11 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
           failures.push(`${redact(model)}: ${retry}`);
         } finally {
           attempt.text = "Counsel consultation ended.";
-          if (started && !measured) {
+          dispatched ||= attempt.dispatched;
+          if (attempt.dispatched && !measured) {
             try {
-              const observed = await client.context({ sessionID: childID }, { signal: AbortSignal.timeout(2_000) });
-              for (const message of observed) {
-                if (message.type === "assistant") state.usage = charge(state.usage, message.cost, message.tokens);
-              }
+              const observed = await client.get({ sessionID: childID }, { signal: AbortSignal.timeout(2_000) });
+              state.usage = charge(state.usage, observed.cost, observed.tokens);
             } catch { /* Interrupted attempts may not have recorded usage. */ }
           }
           // An aborted create may have persisted the supplied ID before returning.
@@ -197,7 +188,8 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
       }
       throw new Error(`No advisor response (${failures.join("; ") || "cost budget exhausted"}). ${failureHelp}`);
     } finally {
-      state.usage = settle(state.usage, isReview, success, now());
+      state.usage = settle(state.usage, isReview, success, dispatched ? now() : undefined);
+      if (state.abort.signal.aborted) sessions.delete(sessionID);
     }
   }
 

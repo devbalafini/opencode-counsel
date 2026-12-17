@@ -6,26 +6,29 @@ diff packing, review formatting, quota transitions, and loop detection.
 entries, collects Git patches, and binds the V2 tools, commands, hooks, and RPC.
 The Bun build emits one server bundle (`dist/plugin.js`) and the separate
 `dist/tui.js` entrypoint required by OpenCode for client-side commands.
+Both load `@opencode/plugin` from the OpenCode host. The published package
+ships `@opencode/schema` as a runtime dependency and declares the host SDK
+as an optional peer; the SDK is installed directly only for development.
 
 ## Consultation
 
 1. Reserve one in-flight slot per executor session. Read its context and, for a
-   review, get a Git patch using literal argv and a verified base revision.
-   Redact source text before packing it.
+   review, check OpenCode's permissions and get Git patches using literal argv
+   and a verified base revision. Redact source text before packing it.
 2. Reserve a V2 child ID, register it in memory, then create the child with an
-   explicit parent, model, durable marker, and wildcard tool denial. Submit a
-   placeholder; the `context` hook replaces assembled messages and system
+   explicit parent, model, durable marker, and wildcard tool denial. Make a
+   transient generation request; the `generate` hook replaces assembled messages and system
    instructions with Counsel's isolated payload and clears tools. A
-   `tool.execute.before` hook rejects executions in guarded children. Auxiliary
-   title, compaction, and retry hooks suppress extra advisor requests.
-3. Wait for the prompt to run and read the assistant message, including recorded
-   tokens and cost. Validate review JSON before formatting it. On transient
+   `tool.execute.before` hook rejects executions in guarded children. The
+   request does not admit a child turn or send a native completion notice.
+3. Read the returned text and reported usage. Validate review JSON before
+   formatting it. On transient
    provider failures, delete that child and try the next model. The tool's signal
    cancels the attempt. Deletion runs in `finally` without the interrupted
    signal. A child whose removal failed stays guarded; its durable marker blocks
    Counsel calls after reload as well.
 4. Commit quota only for usable replies; otherwise refund the reservation.
-   Reported failed-attempt spend is still counted. Clear session state on
+   Start cooldown for dispatched requests and count any reported spend. Clear session state on
    archive, deletion, move, and plugin unload.
 
 ## Controls

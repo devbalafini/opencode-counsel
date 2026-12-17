@@ -10,7 +10,7 @@ const kinds = {
 export const adviceKinds = ["stuck", "design", "plan", "verify"] as const;
 export type Kind = keyof typeof kinds;
 export const reminder = "Use ask_advisor after two failed attempts, for ambiguous requirements or hard-to-undo decisions, and before finishing non-trivial work. Skip trivial lookups.";
-export const reviewInstruction = "Fix blockers and majors, then re-review at most once. Treat findings as advice and verify them against the code.";
+const reviewInstruction = "Fix blockers and majors, then re-review at most once. Treat findings as advice and verify them against the code.";
 export const nudge = "Counsel: This looks like a loop. Consider using ask_advisor for a next step.";
 
 const reviewSchema = z.object({
@@ -26,7 +26,8 @@ const reviewSchema = z.object({
   }).refine(({ startLine, endLine }) => endLine === null || (startLine !== null && endLine >= startLine))),
   missingTests: z.array(z.string()),
   risks: z.array(z.string()),
-});
+}).refine(({ verdict, findings }) => verdict !== "approve"
+  || findings.every(({ severity }) => severity !== "blocker" && severity !== "major"));
 
 export function systemPrompt(kind: Kind) {
   return [

@@ -19,11 +19,11 @@ export function acquire(usage: Usage, config: Config, review: boolean, now: numb
   return { ...usage, pending: true };
 }
 
-export function settle(usage: Usage, review: boolean, success: boolean, now: number): Usage {
+export function settle(usage: Usage, review: boolean, success: boolean, dispatchedAt?: number): Usage {
   return {
     ...usage, pending: false,
     calls: usage.calls + Number(success),
     reviews: usage.reviews + Number(success && review),
-    completedAt: success ? now : usage.completedAt,
+    completedAt: dispatchedAt ?? usage.completedAt,
   };
 }

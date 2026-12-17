@@ -7,7 +7,7 @@
     },
     "advisorModels": {
       "default": [
-        "opencode-go/glm-5.2"
+        "openai/gpt-6.2-sol"
       ],
       "anyOf": [
         {
@@ -123,6 +123,7 @@
     },
     "showAdvisorThinking": {
       "default": false,
+      "description": "Accepted for compatibility; OpenCode V2 transient requests do not expose reasoning text.",
       "type": "boolean"
     },
     "disabled": {

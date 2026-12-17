@@ -12,17 +12,31 @@ export function settings(directory: string, options: unknown) {
     join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "counsel.json"),
     join(directory, ".opencode", "counsel.json"),
   ];
+  const lastValid = new Map<string, unknown>();
   function read() {
     const warnings: string[] = [];
+    let unreadable = false;
     const files = paths.flatMap((source) => {
       try {
-        return [{ source, value: JSON.parse(readFileSync(source, "utf8")) as unknown }];
-      } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-          warnings.push(`${source}: ${error instanceof SyntaxError ? "invalid JSON" : "file could not be read"}`);
+        const value: unknown = JSON.parse(readFileSync(source, "utf8"));
+        const checked = resolveConfig([{ source, value }]);
+        if (checked.warnings.length) {
+          warnings.push(...checked.warnings);
+        } else {
+          lastValid.set(source, value);
+          return [{ source, value }];
         }
-        return [];
+      } catch (error) {
+        const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
+        if (missing && !lastValid.has(source)) return [];
+        warnings.push(`${source}: ${error instanceof SyntaxError ? "invalid JSON" : missing ? "file disappeared" : "file could not be read"}`);
       }
+      if (lastValid.has(source)) {
+        warnings.push(`${source}: using the last valid settings`);
+        return [{ source, value: lastValid.get(source) }];
+      }
+      unreadable = true;
+      return [];
     });
     const layers = [...files, { source: "OpenCode plugin options", value: options }];
     if (disabled !== undefined) layers.push({ source: "/advisor", value: { disabled } });
@@ -37,6 +51,10 @@ export function settings(directory: string, options: unknown) {
       loaded.sources.set("advisorModels", source);
     }
     loaded.warnings.unshift(...warnings);
+    if (unreadable) {
+      loaded.config.disabled = true;
+      loaded.warnings.push("Consultations are blocked until the invalid settings file is corrected or removed.");
+    }
     const message = loaded.warnings.join("\n");
     if (message && message !== lastWarnings) console.warn(`opencode-counsel:\n${message}`);
     lastWarnings = message;

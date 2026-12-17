@@ -4,15 +4,25 @@ import { z } from "zod";
 import { adviceKinds, nudge, reminder } from "../core/prompts";
 import { detectLoop, emptyLoop, type Loop } from "../core/stuck";
 import { advisor } from "./advisor";
-import { reviewInput } from "./git";
+import { ReviewPermissionError, reviewInput } from "./git";
 import { counselRpc } from "./rpc";
 import { settings } from "./settings";
+import { counselTools } from "./transcript";
 
 const askInput = z.strictObject({
   question: z.string().trim().min(1).max(8_000),
   context: z.string().max(12_000).optional(),
   kind: z.enum(adviceKinds).optional(),
 });
+
+async function advisorResult(run: () => Promise<string>, signal: AbortSignal) {
+  try {
+    return { content: await run() };
+  } catch (error) {
+    if (error instanceof ReviewPermissionError) throw error.cause;
+    return { content: signal.aborted ? "Advisor request cancelled." : `Counsel: ${error instanceof Error ? error.message : "Advisor request failed."}` };
+  }
+}
 
 export default Plugin.define({
   id: "opencode-counsel",
@@ -22,35 +32,31 @@ export default Plugin.define({
     const counsel = advisor(ctx.session, config);
     const loops = new Map<string, Loop>();
     const lifecycle = new AbortController();
-    const ownTools = new Set(["ask_advisor", "advisor_review", "advisor_status"]);
 
-    await ctx.session.hook("context", (event) => {
+    await ctx.session.hook("generate", (event) => {
       const child = counsel.children.get(event.sessionID);
-      if (child) {
+      if (!child) return;
+      event.tools = {};
+      event.system = [{ type: "text", text: child.system }];
+      event.messages = [{ role: "user", content: [{ type: "text", text: child.text }] }];
+      event.options.maxTokens = 4_096;
+      child.dispatched = true;
+    });
+    await ctx.session.hook("context", (event) => {
+      if (counsel.children.has(event.sessionID)) {
         event.tools = {};
-        event.system = [{ type: "text", text: child.system }];
-        event.messages = [{ role: "user", content: [{ type: "text", text: child.text }] }];
-        event.options.maxTokens = 4_096;
-        child.dispatched = true;
-      } else {
-        const { config: active } = config.read();
-        if (active.injectReminder && !active.disabled) event.system.push({ type: "text", text: reminder });
+        event.system = [{ type: "text", text: "This is a temporary advisor session." }];
+        event.messages = [{ role: "user", content: [{ type: "text", text: "Counsel consultation ended." }] }];
+        return;
       }
-    });
-    await ctx.session.hook("retry", (event) => {
-      if (counsel.children.has(event.sessionID)) event.decision = { retry: false };
-    });
-    await ctx.session.hook("title", (event) => {
-      if (counsel.children.has(event.sessionID)) event.result = "advisor";
-    });
-    await ctx.session.hook("compaction", (event) => {
-      if (counsel.children.has(event.sessionID)) event.result = { summary: "Counsel consultation" };
+      const { config: active } = config.read();
+      if (active.injectReminder && !active.disabled) event.system.push({ type: "text", text: reminder });
     });
     await ctx.tool.hook("execute.before", (event) => {
       if (counsel.children.has(event.sessionID)) throw new Tool.Error({ message: "Advisor sessions cannot execute tools." });
     });
     await ctx.tool.hook("execute.after", (event) => {
-      if (ownTools.has(event.tool) || counsel.children.has(event.sessionID)) return;
+      if (counselTools.has(event.tool) || counsel.children.has(event.sessionID)) return;
       const { disabled, stuckNudge } = config.read().config;
       if (disabled || !stuckNudge.enabled) {
         loops.delete(event.sessionID);
@@ -94,25 +100,22 @@ export default Plugin.define({
         name: "ask_advisor",
         description: `${reminder} Ask a concrete question and include relevant constraints or attempts. The separate advisor provides advice only.`,
         input: askInput,
-        execute: async ({ question, context, kind }, tool) => {
-          try {
-            return { content: await counsel.run(tool.sessionID, { kind: kind ?? "stuck", question, context }, tool.signal) };
-          } catch (error) {
-            return { content: tool.signal.aborted ? "Advisor call cancelled." : `Counsel: ${error instanceof Error ? error.message : "Advisor request failed."}` };
-          }
-        },
+        execute: ({ question, context, kind }, tool) => advisorResult(
+          () => counsel.run(tool.sessionID, { kind: kind ?? "stuck", question, context }, tool.signal), tool.signal,
+        ),
       });
       editor.add({
         name: "advisor_review",
         description: "Get an independent review of Git changes before finishing substantial code work. Choose working-tree, staged, branch (with optional base), or files (literal repository-relative paths). The plugin collects the diff. Fix blockers and majors, then re-review at most once.",
         input: reviewInput,
-        execute: async (review, tool) => {
-          try {
-            return { content: await counsel.run(tool.sessionID, { kind: "review", review }, tool.signal) };
-          } catch (error) {
-            return { content: tool.signal.aborted ? "Advisor review cancelled." : `Counsel: ${error instanceof Error ? error.message : "Advisor review failed."}` };
-          }
-        },
+        execute: (review, tool) => advisorResult(() => counsel.run(tool.sessionID, {
+          kind: "review", review, projectDirectory: ctx.location.project.directory,
+          authorize: (action, resources) => ctx.permission.assert({
+            sessionID: tool.sessionID, agent: tool.agent,
+            source: { type: "tool", messageID: tool.messageID, id: tool.id },
+            action, resources,
+          }),
+        }, tool.signal), tool.signal),
       });
       editor.add({
         name: "advisor_status",

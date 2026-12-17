@@ -12,10 +12,10 @@ export function reviewPaths(files?: readonly string[]) {
   }))];
 }
 
-export function reviewPatch(patch: string, perFile: number, redact: (text: string) => string) {
+export function reviewPatch(patch: string, perFile: number, redact: (text: string, patch?: boolean) => string) {
   if (/^(?:Binary files .* differ|GIT binary patch|Submodule )|^[-+]Subproject commit /m.test(patch)) return "";
   if (!patch.startsWith("diff --git ")) return "";
-  return clip(redact(patch), perFile);
+  return clip(redact(patch, true), perFile);
 }
 
 export function packDiff(patches: ReadonlyArray<string>, budget: number) {

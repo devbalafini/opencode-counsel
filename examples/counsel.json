@@ -1,6 +1,6 @@
 {
-  "$schema": "../node_modules/opencode-counsel/counsel.schema.json",
-  "advisorModels": ["opencode-go/glm-5.2", "anthropic/claude-sonnet-4-6"],
+  "$schema": "https://raw.githubusercontent.com/devbalafini/opencode-counsel/main/counsel.schema.json",
+  "advisorModels": ["openai/gpt-6.2-sol", "anthropic/claude-sonnet-5-5"],
   "maxCallsPerSession": 20,
   "maxReviewsPerSession": 10,
   "ignoreGlobs": ["internal/fixtures/sensitive/**"],

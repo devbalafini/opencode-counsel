@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import picomatch from "picomatch";
 
 const privateGlobs = [
@@ -15,7 +16,7 @@ const reviewGlobs = [
 export function ignorePaths(globs: readonly string[], review = false) {
   const match = picomatch([...privateGlobs, ...globs, ...(review ? reviewGlobs : [])], { dot: true, nocase: true });
   return (path: string) => {
-    const normalized = path.replaceAll("\\", "/").replace(/^\.\/|^\/+/g, "");
+    const normalized = posix.normalize(path.replaceAll("\\", "/")).replace(/^\/+/, "");
     return match(normalized) || normalized.split("/").some((_, index, segments) => match(segments.slice(index).join("/")));
   };
 }
@@ -25,7 +26,7 @@ const secrets = [
   /\bBearer[ \t]+[A-Za-z0-9._~+/=-]+/gi,
   /\b(?:sk-[\w-]{10,}|sk_(?:live|test)_[\w-]{8,}|gh[pousr]_[\w-]{10,}|github_pat_[\w-]{10,}|xox[baprs]-[\w-]{8,}|AKIA[A-Z0-9]{16}|AIza[\w-]{30,})\b/g,
   /^([+\- ]?(?:\d+[:|]\s*)?[ \t]*(?:export[ \t]+)?[A-Z_][A-Z0-9_]*[ \t]*=[ \t]*).+$/gm,
-  /(?:"|')?\b(?:[\w-]*(?:api[-_]?key|token|password|secret)|authorization)(?:"|')?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;]+)/gi,
+  /(?<![\w-])["']?(?:[\w-]*(?:api[-_]?key|token|password|secret)|authorization)["']?\s*[:=]\s*(?:(["'])(?:\\(?:[^\r\n]|(?=\r?$))|(?!\1)[^\\\r\n])*(?:\1|(?=\r?$))|[^\s"',;]+)/gim,
 ];
 
 export function makeRedactor(enabled: boolean, extra: readonly string[], known: readonly string[] = []) {
@@ -36,9 +37,25 @@ export function makeRedactor(enabled: boolean, extra: readonly string[], known: 
     return /^\w{1,3}$/.test(value) ? `\\b${escaped}\\b` : escaped;
   }).join("|"), "g") : undefined;
   const custom = extra.map((pattern) => new RegExp(pattern, "g"));
-  return (text: string) => {
-    let output = literals ? text.replace(literals, "[redacted]") : text;
-    for (const pattern of [...secrets, ...custom]) output = output.replace(pattern, "[redacted]");
+  const patterns = [...(literals ? [literals] : []), ...secrets, ...custom];
+  return (text: string, patch = false) => {
+    let output = text;
+    for (const pattern of patterns) {
+      if (!patch) {
+        output = output.replace(pattern, "[redacted]");
+        continue;
+      }
+      const source = output;
+      output = source.replace(pattern, (match: string, ...args: unknown[]) => {
+        const offset = args.at(typeof args.at(-1) === "object" ? -3 : -2) as number;
+        const startsLine = offset === 0 || source[offset - 1] === "\n";
+        return match.split("\n").map((line, index) => {
+          if (!line) return "";
+          const prefix = (startsLine || index > 0) ? (/^[ +\-]/.exec(line)?.[0] ?? "") : "";
+          return `${prefix}[redacted]`;
+        }).join("\n");
+      });
+    }
     return output;
   };
 }

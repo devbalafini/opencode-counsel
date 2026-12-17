@@ -40,16 +40,56 @@ test("redacts real-shaped synthetic secrets, dotenv values and custom patterns",
   expect(makeRedactor(false, [])(input)).toBe(input);
 });
 
+test("quoted secrets with escaped quotes are redacted in text and patches", () => {
+  const redact = makeRedactor(true, []);
+  for (const assignment of [
+    String.raw`"password": "prefix\"sensitive suffix", other: ok`,
+    String.raw`'token': 'prefix\'sensitive suffix', other: ok`,
+    String.raw`secret: "prefix\"sensitive suffix`,
+  ]) {
+    for (const patch of [false, true]) {
+      const result = redact(patch ? `+${assignment}\n+keep` : assignment, patch);
+      expect(result.startsWith(patch ? "+[redacted]" : "[redacted]")).toBe(true);
+      if (patch) expect(result.endsWith("\n+keep")).toBe(true);
+      expect(result).not.toMatch(/prefix|sensitive suffix/);
+      if (assignment.endsWith("other: ok")) expect(result).toContain("other: ok");
+    }
+  }
+});
+
+test("redacting a long non-secret line stays responsive", () => {
+  const line = "summary-part-".repeat(16_000);
+  const redact = makeRedactor(true, []);
+  const start = performance.now();
+  expect(redact(line)).toBe(line);
+  expect(performance.now() - start).toBeLessThan(2_000);
+});
+
 test("review path filters cover ignored, binary, dependency and generated files", () => {
   const ignored = ignorePaths(["private/**"], true);
   for (const path of ["sub/.env.local", "src\\vendor\\data.js", "dist/output.js", "package-lock.json", "src/a.generated.ts", "private/a.ts"]) {
     expect(ignored(path)).toBe(true);
   }
   expect(ignored("src/util.ts")).toBe(false);
+  const exact = ignorePaths(["private/customer.txt"]);
+  expect(exact("private/./customer.txt")).toBe(true);
+  expect(exact("C:\\work\\docs\\..\\private\\customer.txt")).toBe(true);
+  expect(exact("private/../customer.txt")).toBe(false);
   expect(reviewPaths(["./src/a.ts", "src\\a.ts"])).toEqual(["src/a.ts"]);
   expect(() => reviewPaths(["../outside"])).toThrow("within");
   expect(reviewPatch("diff --git a/a b/a\nBinary files a/a and b/a differ\n", 128, String)).toBe("");
   expect(packDiff(["x".repeat(150), "y".repeat(150)], 128)).toHaveLength(128);
+});
+
+test("redaction preserves diff signs and every line of a multiline secret patch", () => {
+  const patch = [
+    "diff --git a/f b/f", "--- a/f", "+++ b/f", "@@ -1 +1,4 @@",
+    "-KEEP=old-value", "+KEEP=new-value", "+-----BEGIN PRIVATE KEY-----",
+    "+private-key-body", "+-----END PRIVATE KEY-----",
+  ].join("\n");
+  const result = reviewPatch(patch, 2_000, makeRedactor(true, []));
+  expect(result).toContain("-[redacted]\n+[redacted]\n+[redacted]\n+[redacted]\n+[redacted]");
+  expect(result).not.toMatch(/old-value|new-value|private-key-body/);
 });
 
 test("bounded context pins task/latest/plan, prioritizes old errors and redacts before clipping", () => {
@@ -69,11 +109,20 @@ test("bounded context pins task/latest/plan, prioritizes old errors and redacts 
   expect(clip(`head${"x".repeat(40)}tail`, 30)).toMatch(/^head.*\[truncated \d+ chars\].*tail$/);
 });
 
+test("a full transcript keeps recent errors instead of dropping all of them", () => {
+  const errors = Array.from({ length: 800 }, (_, i) => ({ role: "error" as const, text: `error #${i} ${"detail ".repeat(30)}` }));
+  const transcript = packContext(errors, 24_000, String);
+  expect(transcript).toContain("error #799");
+  expect(transcript).not.toContain("error #0 ");
+  expect(transcript).toContain("older errors omitted");
+  expect(transcript.length).toBeLessThanOrEqual(24_000);
+});
+
 test("quota reserves atomically, refunds without cooldown, and counts reviews inside the call budget", () => {
   const { config } = resolveConfig([{ source: "test", value: { maxCallsPerSession: 2, maxReviewsPerSession: 1 } }]);
   const pending = acquire(emptyUsage, config, true, 100);
   expect(() => acquire(pending, config, false, 100)).toThrow("already in progress");
-  const refunded = settle(pending, true, false, 100);
+  const refunded = settle(pending, true, false);
   const review = settle(acquire(refunded, config, true, 100), true, true, 100);
   expect(() => acquire(review, config, false, 101)).toThrow("cooldown");
   expect(() => acquire(review, config, true, 5_100)).toThrow("review budget");
@@ -125,4 +174,5 @@ test("prompts are kind-specific and reviews validate verdict and line ranges", (
   expect(markdown).toContain("re-review at most once");
   expect(() => formatReview('{"verdict":"made up"}')).toThrow("invalid review");
   expect(() => formatReview(JSON.stringify({ ...review, findings: [{ ...review.findings[0], endLine: 1 }] }))).toThrow("invalid review");
+  expect(() => formatReview(JSON.stringify({ ...review, verdict: "approve" }))).toThrow("invalid review");
 });
