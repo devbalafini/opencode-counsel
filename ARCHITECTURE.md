@@ -13,7 +13,8 @@ as an optional peer; the SDK is installed directly only for development.
 ## Consultation
 
 1. Reserve one in-flight slot per executor session. Read its context and, for a
-   review, check OpenCode's permissions and get Git patches using literal argv
+   review, use Git metadata to narrow the working-tree candidates before
+   requesting read permission. Collect approved patches using literal arguments
    and a verified base revision. Redact source text before packing it.
 2. Reserve a V2 child ID, register it in memory, then create the child with an
    explicit parent, model, durable marker, and wildcard tool denial. Make a
@@ -21,12 +22,12 @@ as an optional peer; the SDK is installed directly only for development.
    instructions with Counsel's isolated payload and clears tools. A
    `tool.execute.before` hook rejects executions in guarded children. The
    request does not admit a child turn or send a native completion notice.
-3. Read the returned text and reported usage. Validate review JSON before
-   formatting it. On transient
-   provider failures, delete that child and try the next model. The tool's signal
-   cancels the attempt. Deletion runs in `finally` without the interrupted
-   signal. A child whose removal failed stays guarded; its durable marker blocks
-   Counsel calls after reload as well.
+3. Read the returned text and reported usage. Format the first complete object
+   that matches the review schema. On transient provider failures or unusable
+   replies, delete that child and try the next model within budget. Tool
+   cancellation and plugin unload abort the request. Deletion runs with its own
+   deadline. A child whose removal failed stays guarded; its durable marker
+   blocks Counsel calls after reload as well.
 4. Commit quota only for usable replies; otherwise refund the reservation.
    Start cooldown for dispatched requests and count any reported spend. Clear session state on
    archive, deletion, move, and plugin unload.

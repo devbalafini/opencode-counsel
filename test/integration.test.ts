@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { advisor, guardMessage } from "../src/adapter-v2/advisor";
 import { collectDiff, ReviewPermissionError } from "../src/adapter-v2/git";
-import { settings } from "../src/adapter-v2/settings";
+import { dotenvValues, settings } from "../src/adapter-v2/settings";
 import { resolveConfig } from "../src/core/config";
 import { ignorePaths } from "../src/core/privacy";
 import { transcript } from "../src/adapter-v2/transcript";
@@ -16,19 +16,24 @@ beforeEach(() => { directory = mkdtempSync(join(tmpdir(), "opencode-counsel-test
 afterEach(() => { rmSync(directory, { recursive: true, force: true }); });
 
 const signal = () => new AbortController().signal;
-const request = { kind: "design" as const, question: "Use opaque-dotenv-value and Bearer fake.test.token?" };
+const request = { kind: "design" as const, question: "Use opaque-dotenv-value and Bearer fake.test.token.123?" };
 
-function fake(outcomes: Record<string, "success" | "429" | "500" | "400" | "cancel" | "create-503" | "missing-model">,
-  beforeRemove?: () => Promise<void>) {
+function fake(outcomes: Record<string, "success" | "429" | "500" | "400" | "cancel" | "create-503" | "missing-model" | "invalid-review" | "valid-review" | "truncated">,
+  beforeRemove?: () => Promise<void>, overrides = {}, controls: {
+    beforeGet?: () => Promise<void>; cleanupTimeout?: number; messages?: SessionMessageInfo[];
+    afterSignalCheck?: (model: string, signal: AbortSignal) => Promise<void>;
+  } = {}) {
   const createOrder: string[] = [];
   const deleted: string[] = [];
   const sent: string[] = [];
+  const limits: number[] = [];
   const live = new Map<string, { model: { providerID: string; id: string }; metadata?: Record<string, unknown> }>();
   const clock = { now: 10_000 };
   const control = new AbortController();
-  const counters = settings(directory, { advisorModels: Object.keys(outcomes), maxCallsPerSession: 2 });
+  const counters = settings(directory, { advisorModels: Object.keys(outcomes), maxCallsPerSession: 2, ...overrides });
   const service = advisor({
     async get({ sessionID }) {
+      if (sessionID === "parent") await controls.beforeGet?.();
       const child = live.get(sessionID);
       return { location: { directory }, metadata: child?.metadata, cost: child ? 0.02 : undefined };
     },
@@ -50,19 +55,24 @@ function fake(outcomes: Record<string, "success" | "429" | "500" | "400" | "canc
       await expect(service.run(sessionID, request, signal())).rejects.toThrow(guardMessage);
       captured.dispatched = true;
       sent.push(captured.text);
+      limits.push(captured.maxOutputTokens);
       const model = live.get(sessionID)?.model;
       const outcome = model && outcomes[`${model.providerID}/${model.id}`];
       if (outcome === "cancel") control.abort();
       options.signal.throwIfAborted();
+      if (model) await controls.afterSignalCheck?.(model.id, options.signal);
       if (outcome === "missing-model") throw { _tag: "SessionRunnerModel.ModelUnavailableError" };
       if (outcome && /^\d+$/.test(outcome)) throw { status: Number(outcome), message: "upstream" };
-      return {
-        text: "Check the contract first.", cost: 0.02,
-        tokens: { input: 20, output: 8, reasoning: 0, cache: { read: 0, write: 0 } },
-      };
+      const text = outcome === "invalid-review" ? '{"verdict":"approve"'
+        : outcome === "valid-review" ? 'Review below:\n{"verdict":"approve","findings":[],"missingTests":[],"risks":[]}\nDone.'
+        : outcome === "truncated" ? "" : "Check the contract first.";
+      return { text, cost: 0.02, tokens: {
+        input: 20, output: outcome === "truncated" ? 0 : 8,
+        reasoning: outcome === "truncated" ? captured.maxOutputTokens : 0, cache: { read: 0, write: 0 },
+      } };
     },
     async context({ sessionID }): Promise<SessionMessageInfo[]> {
-      if (sessionID === "parent") return [
+      if (sessionID === "parent") return controls.messages ?? [
         { id: "msg_start", type: "user", time: { created: 0 }, text: "Original task with ghp_123456789012" },
       ];
       throw new Error("Transient advisor responses should not enter child history");
@@ -72,22 +82,34 @@ function fake(outcomes: Record<string, "success" | "429" | "500" | "400" | "canc
       if (!live.delete(sessionID)) throw { _tag: "Session.NotFoundError" };
       deleted.push(sessionID);
     },
-  }, counters, () => clock.now);
-  return { service, createOrder, sent, deleted, live, clock, control };
+  }, counters, () => clock.now, controls.cleanupTimeout);
+  return { service, createOrder, sent, deleted, live, clock, control, limits };
 }
 
+test("root dotenv values are selected by credential name or entropy", () => {
+  writeFileSync(join(directory, ".env"), "DEBUG=true\nPORT=3000\nNODE_ENV=development\nLABEL=authentication\nPRIVATE=false\nTOKEN=null\nBASE_URL=https://localhost:8080\n");
+  writeFileSync(join(directory, ".env.local"), "DBPASSWORD='test credential'\nOPAQUE=G9m4K2q7\nLETTERS=PqRstUvWxY\nLOWER=qzvxpkmjwfrtnsbhgu\nREPEATED=aaaaaaaa1\n");
+  expect(dotenvValues(directory).sort()).toEqual(["G9m4K2q7", "PqRstUvWxY", "qzvxpkmjwfrtnsbhgu", "test credential"]);
+});
+
 test("failover preserves order, redacts before send, deletes all children and enforces cooldown", async () => {
-  writeFileSync(join(directory, ".env"), "KEY=opaque-dotenv-value\n");
-  const { service, createOrder, sent, deleted, live, clock } = fake({
+  const database = "postgres://test:fixture-pass@localhost/db";
+  writeFileSync(join(directory, ".env"), `KEY=opaque-dotenv-value\nDEBUG=true\nDATABASE_URL=${database}\nPUBLIC_URL=https://localhost:8080\n`);
+  const { service, createOrder, sent, deleted, live, clock, limits } = fake({
     "primary/one": "429", "fallback/org/two": "500", "last/three": "success",
   });
-  expect(await service.run("parent", request, signal())).toContain("last/three");
+  const context = `const enabled = true; // true by default\nLogs show ${database} and https://localhost:8080`;
+  expect(await service.run("parent", { ...request, context }, signal())).toContain("last/three");
   expect(createOrder).toEqual(["primary/one", "fallback/org/two", "last/three"]);
   expect(deleted).toHaveLength(3);
   expect(live.size).toBe(0);
   expect(sent).toHaveLength(3);
+  expect(limits).toEqual([4_096, 4_096, 4_096]);
   for (const payload of sent) {
     expect(payload).toContain("Original task");
+    expect(payload).toContain("const enabled = true; // true by default");
+    expect(payload).toContain("https://localhost:8080");
+    expect(payload).not.toContain(database);
     expect(payload).toContain("[redacted]");
     expect(payload).not.toMatch(/opaque-dotenv-value|fake\.test\.token|ghp_123456789012/);
   }
@@ -97,6 +119,59 @@ test("failover preserves order, redacts before send, deletes all children and en
   clock.now += 5_000;
   expect(await service.run("parent", request, signal())).toContain("last/three");
   service.cleanup("parent");
+  expect(service.status("parent")).toContain("0/2 calls");
+});
+
+function prepareReview() {
+  execFileSync("git", ["init", "-b", "main"], { cwd: directory, stdio: "pipe" });
+  writeFileSync(join(directory, "change.ts"), "export const value = 1;\n");
+  return {
+    kind: "review" as const, review: { scope: "working-tree" as const }, projectDirectory: directory,
+    authorize: async () => {},
+  };
+}
+
+test("an invalid paid review fails over, charges both attempts and counts one review", async () => {
+  const { service, createOrder, deleted, limits } = fake({ "primary/one": "invalid-review", "backup/two": "valid-review" });
+  const result = await service.run("parent", prepareReview(), signal());
+  expect(result).toContain("Advisor: backup/two");
+  expect(result).toContain("Verdict: approve");
+  expect(createOrder).toEqual(["primary/one", "backup/two"]);
+  expect(limits).toEqual([8_192, 8_192]);
+  expect(deleted).toHaveLength(2);
+  expect(service.status("parent")).toContain("1/2 calls · 1/10 reviews");
+  expect(service.status("parent")).toContain("$0.040000");
+});
+
+test("a review returned after its deadline is charged but cannot stop failover", async () => {
+  const { service, createOrder } = fake({ "primary/one": "valid-review", "backup/two": "valid-review" },
+    undefined, { timeoutSeconds: 1 }, {
+      afterSignalCheck: async (model, attempt) => {
+        if (model === "one") await new Promise<void>((resolve) => attempt.addEventListener("abort", () => resolve(), { once: true }));
+      },
+    });
+  await expect(service.run("parent", prepareReview(), signal())).resolves.toContain("Advisor: backup/two");
+  expect(createOrder).toEqual(["primary/one", "backup/two"]);
+  expect(service.status("parent")).toContain("1/2 calls · 1/10 reviews");
+  expect(service.status("parent")).toContain("$0.040000");
+});
+
+test("exhausted output has actionable guidance and its spend can stop failover without counting a review", async () => {
+  const { service, createOrder, deleted, limits } = fake({ "primary/one": "truncated", "backup/two": "valid-review" },
+    undefined, { maxOutputTokens: 128, maxCostPerSession: 0.02 });
+  const review = prepareReview();
+  await expect(service.run("parent", review, signal())).rejects.toThrow("output appears truncated; raise maxOutputTokens");
+  expect(createOrder).toEqual(["primary/one"]);
+  expect(limits).toEqual([128]);
+  expect(deleted).toHaveLength(1);
+  expect(service.status("parent")).toContain("0/2 calls · 0/10 reviews");
+  expect(service.status("parent")).toContain("$0.020000 / $0.02");
+});
+
+test("an advice reply at the output cap reports likely truncation instead of returning partial text", async () => {
+  const { service, limits } = fake({ "primary/one": "success" }, undefined, { maxOutputTokens: 8 });
+  await expect(service.run("parent", request, signal())).rejects.toThrow("output appears truncated; raise maxOutputTokens");
+  expect(limits).toEqual([8]);
   expect(service.status("parent")).toContain("0/2 calls");
 });
 
@@ -137,6 +212,44 @@ test("an unavailable primary model falls back in order", async () => {
   expect(await service.run("parent", request, signal())).toContain("backup/two");
   expect(createOrder).toEqual(["missing/one", "backup/two"]);
   expect(deleted).toHaveLength(2);
+});
+
+test("a malformed middle model cannot stop a later fallback", async () => {
+  const { service, createOrder } = fake({ "primary/one": "429", typo: "success", "backup/two": "success" });
+  await expect(service.run("parent", request, signal())).resolves.toContain("backup/two");
+  expect(createOrder).toEqual(["primary/one", "backup/two"]);
+});
+
+test("a stalled child deletion releases the slot and keeps the child guarded", async () => {
+  const stalled = Promise.withResolvers<void>();
+  let removals = 0;
+  const { service, clock, live } = fake({ "primary/one": "success" },
+    async () => { if (removals++ === 0) await stalled.promise; }, {}, { cleanupTimeout: 25 });
+  try {
+    await expect(service.run("parent", request, signal())).rejects.toThrow("Could not delete");
+    expect(service.status("parent")).not.toContain("in progress");
+    expect(service.status("parent")).toContain("$0.020000");
+    const childID = [...live.keys()][0]!;
+    await expect(service.run(childID, request, signal())).rejects.toThrow(guardMessage);
+    clock.now += 5_000;
+    await expect(service.run("parent", request, signal())).resolves.toContain("primary/one");
+  } finally {
+    stalled.resolve();
+  }
+});
+
+test("unload cancels a consultation waiting on the parent lookup", async () => {
+  const waiting = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const { service, createOrder } = fake({ "primary/one": "success" }, undefined, {}, {
+    beforeGet: async () => { started.resolve(); await waiting.promise; },
+  });
+  const work = service.run("parent", request, signal());
+  await started.promise;
+  service.dispose();
+  waiting.resolve();
+  await expect(work).rejects.toThrow("aborted");
+  expect(createOrder).toEqual([]);
 });
 
 test("session cleanup keeps the advisor slot until the interrupted run settles", async () => {
@@ -196,6 +309,16 @@ test("broken side files cannot silently relax existing privacy settings or enabl
   expect(protectedSettings.read().config.ignoreGlobs).toEqual(["private/**"]);
 });
 
+test("rejected plugin options block consultation even after an on command", async () => {
+  const opts = { ignoreGlobs: false, redactPatterns: ["["], maxCostPerSession: "1" };
+  const config = settings(directory, opts);
+  expect(config.command("on").config.disabled).toBe(true);
+  expect(config.read().warnings.join("\n")).toContain("rejected maxCostPerSession");
+  const { service, createOrder } = fake({ "primary/one": "success" }, undefined, opts);
+  await expect(service.run("parent", request, signal())).rejects.toThrow("blocked");
+  expect(createOrder).toEqual([]);
+});
+
 test("path-bearing search and shell results omit ignored files", () => {
   const messages = [{
     id: "msg_search", type: "assistant", time: { created: 0 }, agent: "build", model: { providerID: "test", id: "test" },
@@ -217,6 +340,37 @@ test("path-bearing search and shell results omit ignored files", () => {
   }], ignorePaths(["private/customer info.txt", "private/customer.txt"]));
   expect(packed).toHaveLength(1);
   expect(packed[0]?.text).toContain("src/public.ts");
+});
+
+test("quoted ignored paths and escaped dotenv secrets never enter the advisor payload", async () => {
+  const secret = 'fixture"with-quote';
+  writeFileSync(join(directory, ".env"), `PASSWORD='${secret}'\n`);
+  const shell = (command: string, output: string): SessionMessageInfo => ({
+    id: "msg_shell", type: "shell", time: { created: 0 }, shellID: "shell_list", command, status: "exited",
+    output: { output, size: output.length, cursor: output.length, truncated: false },
+  });
+  const messages: SessionMessageInfo[] = [
+    shell('cat "private/customer info.txt"', "private shell output"),
+    { id: "msg_tool", type: "assistant", time: { created: 0 }, agent: "build", model: { providerID: "test", id: "test" },
+      content: [
+        { type: "tool", id: "tool_hidden", name: "shell", time: { created: 0 }, state: {
+          status: "completed", input: { command: "cat 'private/customer info.txt'" },
+          content: [{ type: "text", text: "private tool output" }],
+        } },
+        { type: "tool", id: "tool_public", name: "shell", time: { created: 0 }, state: {
+          status: "completed", input: { command: `echo ${secret}` },
+          content: [{ type: "text", text: "public tool output" }],
+        } },
+      ],
+    },
+  ];
+  const { service, sent } = fake({ "primary/one": "success" }, undefined, {
+    ignoreGlobs: ["private/customer info.txt"],
+  }, { messages });
+  await service.run("parent", request, signal());
+  expect(sent[0]).toContain("public tool output");
+  expect(sent[0]).toContain("echo [redacted]");
+  expect(sent[0]).not.toMatch(/with-quote|private shell output|private tool output/);
 });
 
 test("denying the Git permission stops before spawning Git or creating an advisor", async () => {
@@ -271,6 +425,13 @@ test("real Git review scopes collect changes and exclude ignored, binary and loc
   const recreated = await diff({ scope: "files", files: ["main.ts"] });
   expect(recreated).toContain("-export const number = 2;");
   expect(recreated).toContain("+export const recreated = 5;");
+  writeFileSync(join(directory, "main.ts"), "export const number = 2;\n");
+  await expect(diff({ scope: "files", files: ["main.ts"] })).resolves.toBe("");
+  writeFileSync(join(directory, ".git", "info", "exclude"), "main.ts\n");
+  writeFileSync(join(directory, "main.ts"), "export const localOnly = 6;\n");
+  const ignoredReplacement = await diff({ scope: "files", files: ["main.ts"] });
+  expect(ignoredReplacement).toContain("-export const number = 2;");
+  expect(ignoredReplacement).not.toContain("localOnly");
 
   const deniedRead = await collectDiff(directory, directory, { scope: "files", files: ["main.ts"] }, config,
     (text) => text, signal(), async (action, paths) => {
@@ -280,6 +441,31 @@ test("real Git review scopes collect changes and exclude ignored, binary and loc
       }
     }).catch((error: unknown) => error);
   expect(deniedRead).toBeInstanceOf(ReviewPermissionError);
+});
+
+test("working-tree discovery skips clean files and keeps staged changes and same-size edits", async () => {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: directory, stdio: "pipe" });
+  git("init", "-b", "main");
+  const old = Date.now() / 1_000 - 60;
+  for (let index = 0; index < 101; index++) {
+    const file = join(directory, `file-${index}.txt`);
+    writeFileSync(file, "base\n");
+    utimesSync(file, old, old);
+  }
+  git("add", ".");
+  git("-c", "user.name=Counsel Test", "-c", "user.email=counsel@example.test", "commit", "-m", "base");
+  const reads: string[] = [];
+  const diff = () => collectDiff(directory, directory, { scope: "working-tree" }, resolveConfig([]).config, String,
+    signal(), async (action, resources) => { if (action === "read") reads.push(...resources); });
+  await expect(diff()).resolves.toBe("");
+  expect(reads).toEqual([]);
+  writeFileSync(join(directory, "file-1.txt"), "next\n");
+  git("add", "file-1.txt");
+  writeFileSync(join(directory, "file-50.txt"), "diff\n");
+  const result = await diff();
+  expect(result).toContain("+next");
+  expect(result).toContain("+diff");
+  expect(reads.sort()).toEqual([join(directory, "file-1.txt"), join(directory, "file-50.txt")].sort());
 });
 
 test("working-tree review checks read permission before Git sends a file to its clean filter", async () => {
@@ -295,7 +481,7 @@ test("working-tree review checks read permission before Git sends a file to its 
   const previous = process.env.GIT_TRACE;
   process.env.GIT_TRACE = trace;
   const ranFilter = () => existsSync(trace) && /run_command: cat\b/.test(readFileSync(trace, "utf8"));
-  const diff = (allow: boolean) => collectDiff(directory, directory, { scope: "files", files: ["sample.txt"] },
+  const diff = (allow: boolean) => collectDiff(directory, directory, { scope: "working-tree" },
     resolveConfig([]).config, String, signal(), async (action) => {
       if (action !== "read") return;
       expect(ranFilter()).toBe(false);

@@ -51,6 +51,11 @@
       "minimum": 1,
       "maximum": 3600
     },
+    "maxOutputTokens": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 128000
+    },
     "transcriptCharBudget": {
       "default": 24000,
       "type": "integer",

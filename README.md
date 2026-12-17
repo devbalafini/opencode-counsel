@@ -15,10 +15,10 @@ executor to act on.
 
 ### From npm
 
-Once the first release is on npm, install for all projects:
+Install for all projects:
 
 ```sh
-opencode plugin add opencode-counsel@0.1.0
+opencode plugin add opencode-counsel@0.1.1
 ```
 
 For a single project, add the package to the `plugins` array in its
@@ -27,7 +27,7 @@ For a single project, add the package to the `plugins` array in its
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-counsel@0.1.0"]
+  "plugins": ["opencode-counsel@0.1.1"]
 }
 ```
 
@@ -35,6 +35,10 @@ OpenCode installs the package and loads its tools, slash commands, and TUI
 picker. Check with `opencode plugin list` from the project or open `/advisor`
 in the TUI. Counsel uses the SDK supplied by the OpenCode host; installing
 the npm package does not install a second SDK.
+
+If upgrading a pinned install, replace the old version in the same config
+file. For a global install managed through the CLI, remove the old pin with
+`opencode plugin remove opencode-counsel@0.1.0`, then use the install command above.
 
 ### From GitHub
 
@@ -107,8 +111,9 @@ non-ignored files. `staged` covers the index. `branch` covers committed changes
 from the merge base; it defaults to `origin/HEAD` or `main`. `files` limits the
 working-tree patch to literal repository-relative filenames. Git commands and
 review file paths go through OpenCode's shell and read permissions. Empty
-reviews are returned locally. Working-tree reviews may ask to read unchanged
-tracked files: Git checks their contents only after the read permission check.
+reviews are returned locally. Working-tree reviews skip tracked files that
+clearly match Git's cached file metadata. When the metadata is inconclusive,
+Counsel asks for read permission before Git checks file contents.
 The advisor reports a verdict, severity-ranked findings
 with locations and fixes, missing tests, and risks. Fix verified blockers and
 majors before finishing; re-review at most once.
@@ -143,19 +148,22 @@ model can also fail at call time. Neither prevents the plugin from loading.
 If a previously valid file breaks or disappears, its last valid settings stay
 in effect until the file is fixed or the plugin reloads. A file that is present
 but has never been valid blocks advisor requests until corrected or removed.
+Invalid plugin `options` also block consultations, so a typo cannot remove
+a privacy or cost limit.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `advisorModels` | `["openai/gpt-6.2-sol"]` | String or ordered list; first `/` separates provider from model. Failover tries unavailable models, authentication, rate-limit, timeout and provider 5xx errors. |
+| `advisorModels` | `["openai/gpt-6.2-sol"]` | String or ordered list; first `/` separates provider from model. Failover covers unavailable models, authentication, rate limits, timeouts, provider 5xx errors, and unusable replies such as invalid reviews. |
 | `maxCallsPerSession` | `20` | Successful advice and review calls combined. `0` blocks all calls. |
 | `maxReviewsPerSession` | `10` | Successful reviews within the total above. `0` blocks reviews. |
 | `cooldownSeconds` | `5` | Delay after a request reaches the advisor, even if it returns an unusable result. Local validation and permission failures do not start cooldown. |
 | `timeoutSeconds` | `90` | Timeout for preparation and for each model attempt. |
+| `maxOutputTokens` | `4096` for advice, `8192` for review | Optional integer from 1 to 128000. If set, applies to both. Reasoning can consume this budget; use a value supported by your advisor models. |
 | `maxCostPerSession` | unset | USD cutoff before starting another attempt; a final attempt can exceed it. Failed or interrupted requests may not have complete SDK usage. |
 | `transcriptCharBudget` | `24000` | Packed transcript, including pinned first/latest user messages and recent plan or todo state. Errors have priority when space is tight. |
 | `diffCharBudget` | `60000` | Overall patch character limit. |
 | `perFileDiffCharBudget` | `12000` | Character limit for each file patch. |
-| `redact` | `true` | Scrub recognizable key formats, bearer tokens, private keys, dotenv assignments and known values from checkout-root `.env*` files. |
+| `redact` | `true` | Scrub recognizable key formats, bearer tokens, private keys, and credential values. Ordinary assignments are preserved. |
 | `redactPatterns` | `[]` | Extra JavaScript regular expressions, matched globally against outbound text. |
 | `ignoreGlobs` | `[]` | Exclude paths from diffs and attributable tool output. Private paths and common vendor, generated, binary, and lock files are also excluded from review. |
 | `stuckNudge.enabled` | `true` | Suggest using Counsel when tool failures or edits repeat. This never starts inference. |
@@ -164,13 +172,19 @@ but has never been valid blocks advisor requests until corrected or removed.
 | `showAdvisorThinking` | `false` | Accepted for compatibility. The OpenCode V2 transient API does not return reasoning text. |
 | `disabled` | `false` | Disable advisor inference, reminders, and nudges. |
 
-The selected provider receives the redacted, packed task context and review
-diff. Redaction is pattern-based: secrets or ignored content pasted into free
-text without attributable paths may escape filtering. Session quotas and usage
+Each advisor attempted receives the redacted, packed task context and review
+diff. Counsel also matches secret-like values from `.env` and `.env.*` files in
+the session's working directory: credential names and high-entropy values
+qualify, while booleans, small integers, and common environment names are
+skipped. Redaction is pattern-based; unfamiliar secrets or ignored content
+pasted into free text can escape filtering. Session quotas and usage
 reset when the plugin unloads or the session is archived, deleted, or moved.
 OpenCode can retry a transient provider error within the configured model
-attempt timeout. The executor receives the tool result without a separate
-child-session completion notice.
+attempt timeout. A failed attempt can incur provider charges without using a
+successful call or review slot. If Counsel reports likely truncation, raise
+`maxOutputTokens` or narrow the diff. OpenCode's transient API does not expose a
+finish reason, so Counsel uses reported token usage to flag likely truncation.
+The executor receives the tool result without a separate child-session completion notice.
 
 ## Development
 
@@ -201,6 +215,20 @@ Use a disposable repo and test credentials:
 6. Repeat a failing test command. Confirm one nudge, no advisor usage, and
    that turning off the nudge or the plugin takes effect immediately.
 
+### Live reasoning-model review
+
+Install the packed build in a disposable project and choose a signed-in
+reasoning model in `.opencode/counsel.json`. Stage roughly 60 KB of synthetic
+changes across several files, with a known logic bug. Start with that model as
+the only advisor and `maxOutputTokens: 128`. In a new session, ask the executor
+to call `advisor_review` with `{"scope":"staged"}`, then call `advisor_status`.
+If the cap leaves the model without a usable reply, check the error guidance,
+the unchanged review count, and any reported usage. Remove the override and
+repeat to check the verdict and findings. To check live model selection on
+failure, prepend an unavailable `provider/model` ID and confirm the result
+names the configured fallback. `bun test` covers deterministic invalid review
+failover and accounting without provider calls.
+
 ### npm release
 
 From a clean release checkout, with Bun and npm installed:
@@ -215,10 +243,12 @@ OpenCode entrypoints. Check the dry-run file list for the bundles, config
 schema, examples, and documentation. Once the release is approved, run
 `npm publish` from an npm account authorized to publish the package.
 
-Check `bun audit --production` before a release. Install the packed plugin in
-a clean project to verify the production tree without the development SDK.
-The source checkout pins `tar` 8 for the development SDK; that override does
-not update an existing OpenCode installation.
+Run `bun audit` and `bun audit --production` before a release. The source
+checkout overrides vulnerable dependencies pulled in by the development SDK;
+those overrides do not update the OpenCode host. To test what npm ships, run
+`npm pack`, install the resulting tarball in a clean project, and configure
+`"./node_modules/opencode-counsel"` in that project's `plugins` array. Use an
+isolated OpenCode config if another Counsel version is installed globally.
 
 ## Source tree
 

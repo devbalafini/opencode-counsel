@@ -29,15 +29,39 @@ test("config keeps valid lower-priority values and reports rejected keys", () =>
 test("redacts real-shaped synthetic secrets, dotenv values and custom patterns", () => {
   const redact = makeRedactor(true, ["custom-[a-z]+"], ["known-value", "a=b"]);
   const input = [
-    "Authorization: Bearer abc.def", "ghp_123456789012", "sk-proj-123456789012",
-    "+MY_VAR=dotenv-value", "api_key: \"a quoted value\"", "custom-hide",
+    "Header: Bearer abc.def.1234567890", "ghp_123456789012", "sk-proj-123456789012",
+    "export SERVICE_KEY=dotenv-value", "api_key: \"a quoted value\"", "custom-hide",
     "-----BEGIN PRIVATE KEY-----\nSECRET-BODY\n-----END PRIVATE KEY-----", "known-value a=b",
   ].join("\n");
   const output = redact(input);
   for (const secret of ["abc.def", "123456789012", "dotenv-value", "quoted value", "custom-hide", "SECRET-BODY", "known-value", "a=b"]) {
     expect(output).not.toContain(secret);
   }
+  expect(output).toContain("export SERVICE_KEY=[redacted]");
   expect(makeRedactor(false, [])(input)).toBe(input);
+});
+
+test("redaction preserves ordinary code and bearer documentation", () => {
+  const redact = makeRedactor(true, []);
+  const lines = [
+    "MAX_RETRIES = 5", "CONFIG_PATH = build/settings.json", "SHELL := /bin/sh",
+    "const enabled = true; // true by default", "Use Bearer authentication for the API",
+    "password: string;", "const settings: { accessToken: string[] } = input;",
+    "function f(token: Token) {}", "interface Config { password: Promise<string>; }",
+    "type Options = { token: Token | null };", "type Config = { password: Alpha & Beta };",
+  ];
+  for (const line of lines) {
+    expect(redact(line)).toBe(line);
+    expect(redact(`+${line}`, true)).toBe(`+${line}`);
+  }
+  expect(redact("DBPASSWORD=compact-test-credential")).toBe("DBPASSWORD=[redacted]");
+  expect(redact("password: AbCdEfGhIjKl")).toBe("password: [redacted]");
+  expect(redact("password: Alpha&Beta")).toBe("password: [redacted]");
+  expect(redact("Authorization: Bearer a1b2c3d4e5f6g7h8")).toBe("Authorization: [redacted]");
+  expect(redact("Authorization: Basic dGVzdDpmaXh0dXJl")).not.toContain("dGVzdDpmaXh0dXJl");
+  expect(redact('+  "Authorization": "Basic dGVzdDpmaXh0dXJl"', true)).not.toContain("dGVzdDpmaXh0dXJl");
+  expect(redact("PASSWORD=part(one){two}<three>")).toBe("PASSWORD=[redacted]");
+  expect(redact("-PASSWORD=part(one){two}<three>", true)).toBe("-PASSWORD=[redacted]");
 });
 
 test("quoted secrets with escaped quotes are redacted in text and patches", () => {
@@ -49,12 +73,24 @@ test("quoted secrets with escaped quotes are redacted in text and patches", () =
   ]) {
     for (const patch of [false, true]) {
       const result = redact(patch ? `+${assignment}\n+keep` : assignment, patch);
-      expect(result.startsWith(patch ? "+[redacted]" : "[redacted]")).toBe(true);
+      const name = assignment.slice(0, assignment.indexOf(":"));
+      expect(result.startsWith(`${patch ? "+" : ""}${name}: [redacted]`)).toBe(true);
       if (patch) expect(result.endsWith("\n+keep")).toBe(true);
       expect(result).not.toMatch(/prefix|sensitive suffix/);
       if (assignment.endsWith("other: ok")) expect(result).toContain("other: ok");
     }
   }
+});
+
+test("a credential on the next JSON line is masked without dropping diff markers", () => {
+  const redact = makeRedactor(true, []);
+  expect(redact('  "password":\n    "fixture-pass"')).toBe('  "password":\n    [redacted]');
+  expect(redact('+  "password":\n+    "fixture-pass"\n+  "next": true', true))
+    .toBe('+  "password":\n+    [redacted]\n+  "next": true');
+  expect(redact('   "password":\n-    "previous",\n+    "replacement",', true))
+    .toBe('   "password":\n-    [redacted],\n+    [redacted],');
+  expect(redact('-  "password":\n+  "password": "replacement"', true))
+    .toBe('-  "password":\n+  "password": [redacted]');
 });
 
 test("redacting a long non-secret line stays responsive", () => {
@@ -67,7 +103,7 @@ test("redacting a long non-secret line stays responsive", () => {
 
 test("review path filters cover ignored, binary, dependency and generated files", () => {
   const ignored = ignorePaths(["private/**"], true);
-  for (const path of ["sub/.env.local", "src\\vendor\\data.js", "dist/output.js", "package-lock.json", "src/a.generated.ts", "private/a.ts"]) {
+  for (const path of ["sub/.env.local", "src\\vendor\\data.js", "dist/output.js", "package-lock.json", "src/a.generated.ts", "private/a.ts", "Cargo.lock", "sub/deno.lock"]) {
     expect(ignored(path)).toBe(true);
   }
   expect(ignored("src/util.ts")).toBe(false);
@@ -84,11 +120,11 @@ test("review path filters cover ignored, binary, dependency and generated files"
 test("redaction preserves diff signs and every line of a multiline secret patch", () => {
   const patch = [
     "diff --git a/f b/f", "--- a/f", "+++ b/f", "@@ -1 +1,4 @@",
-    "-KEEP=old-value", "+KEEP=new-value", "+-----BEGIN PRIVATE KEY-----",
+    "-API_KEY=old-value", "+API_KEY=new-value", "+-----BEGIN PRIVATE KEY-----",
     "+private-key-body", "+-----END PRIVATE KEY-----",
   ].join("\n");
   const result = reviewPatch(patch, 2_000, makeRedactor(true, []));
-  expect(result).toContain("-[redacted]\n+[redacted]\n+[redacted]\n+[redacted]\n+[redacted]");
+  expect(result).toContain("-API_KEY=[redacted]\n+API_KEY=[redacted]\n+[redacted]\n+[redacted]\n+[redacted]");
   expect(result).not.toMatch(/old-value|new-value|private-key-body/);
 });
 
@@ -166,13 +202,18 @@ test("prompts are kind-specific and reviews validate verdict and line ranges", (
   expect(systemPrompt("review")).toContain("Return only JSON");
   const review = {
     verdict: "changes-requested",
-    findings: [{ severity: "major", file: "src/main.ts", startLine: 2, endLine: 4, problem: "Lost updates.", why: "Data can disappear.", fix: "Await the write." }],
+    findings: [{ severity: "major", file: "src/main.ts", startLine: 2, endLine: 4, problem: 'Broken "}" handling.', why: "Data can disappear.", fix: "Await the write." }],
     missingTests: ["Concurrent write"], risks: ["Existing callers"],
   };
-  const markdown = formatReview(`\`\`\`json\n${JSON.stringify(review)}\n\`\`\``);
-  expect(markdown).toContain("major** src/main.ts:2–4");
-  expect(markdown).toContain("re-review at most once");
-  expect(() => formatReview('{"verdict":"made up"}')).toThrow("invalid review");
-  expect(() => formatReview(JSON.stringify({ ...review, findings: [{ ...review.findings[0], endLine: 1 }] }))).toThrow("invalid review");
-  expect(() => formatReview(JSON.stringify({ ...review, verdict: "approve" }))).toThrow("invalid review");
+  const json = JSON.stringify(review);
+  for (const text of [json, `\`\`\`json\n${json}\n\`\`\``, `Here's my {review}:\n${json}`, `${json}\nEnd of review.`,
+    `Example: {}\nInvalid: {"example":}\nActual review:\n${json}`, `Unfinished example: {"verdict":\nActual review:\n${json}`]) {
+    const markdown = formatReview(text);
+    expect(markdown).toContain("major** src/main.ts:2–4");
+    expect(markdown).toContain("re-review at most once");
+  }
+  expect(formatReview(json.slice(0, -1))).toBeUndefined();
+  expect(formatReview('{"verdict":"made up"}')).toBeUndefined();
+  expect(formatReview(JSON.stringify({ ...review, findings: [{ ...review.findings[0], endLine: 1 }] }))).toBeUndefined();
+  expect(formatReview(JSON.stringify({ ...review, verdict: "approve" }))).toContain("Verdict: changes-requested");
 });

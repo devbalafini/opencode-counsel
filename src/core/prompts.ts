@@ -26,8 +26,7 @@ const reviewSchema = z.object({
   }).refine(({ startLine, endLine }) => endLine === null || (startLine !== null && endLine >= startLine))),
   missingTests: z.array(z.string()),
   risks: z.array(z.string()),
-}).refine(({ verdict, findings }) => verdict !== "approve"
-  || findings.every(({ severity }) => severity !== "blocker" && severity !== "major"));
+});
 
 export function systemPrompt(kind: Kind) {
   return [
@@ -38,19 +37,51 @@ export function systemPrompt(kind: Kind) {
   ].filter(Boolean).join("\n");
 }
 
-export function formatReview(text: string): string {
-  try {
-    const stripped = text.trim().replace(/^```(?:json)?\s*\n|\n```\s*$/gi, "");
-    const { verdict, findings, missingTests, risks } = reviewSchema.parse(JSON.parse(stripped));
+function* reviewObjects(text: string) {
+  const start = /\{\s*(?=["}])/g;
+  const restart = /^[ \t]*\{\s*"(?:verdict|findings|missingTests|risks)"\s*:/gm;
+  let recoveries = 0;
+  for (let match = start.exec(text); match; match = start.exec(text)) {
+    let depth = 0;
+    let quoted = false;
+    for (let index = match.index; index < text.length; index++) {
+      const char = text[index];
+      if (quoted && char === "\\") index++;
+      else if (char === '"') quoted = !quoted;
+      else if (!quoted && char === "{") depth++;
+      else if (!quoted && char === "}" && --depth === 0) {
+        start.lastIndex = index + 1;
+        yield text.slice(match.index, index + 1);
+        break;
+      }
+    }
+    if (depth !== 0) {
+      // shortcut: bound rescans after unfinished objects; complete objects need no recovery.
+      if (recoveries++ === 3) return;
+      restart.lastIndex = match.index + 1;
+      const next = restart.exec(text);
+      if (!next) return;
+      start.lastIndex = next.index;
+    }
+  }
+}
+
+export function formatReview(text: string): string | undefined {
+  for (const object of reviewObjects(text)) {
+    let parsed: unknown;
+    try { parsed = JSON.parse(object); } catch { continue; }
+    const checked = reviewSchema.safeParse(parsed);
+    if (!checked.success) continue;
+    const { verdict, findings, missingTests, risks } = checked.data;
+    const hasMajorFindings = findings.some(({ severity }) => severity === "blocker" || severity === "major");
+    const finalVerdict = verdict === "approve" && hasMajorFindings ? "changes-requested" : verdict;
     return [
-      `**Verdict: ${verdict}**`,
+      `**Verdict: ${finalVerdict}**`,
       ...findings.map(({ severity, file, startLine, endLine, problem, why, fix }) =>
         `- **${severity}** ${file}${startLine ? `:${startLine}${endLine && endLine !== startLine ? `–${endLine}` : ""}` : ""} — ${problem} ${why} **Fix:** ${fix}`),
       ...(missingTests.length ? [`\n**Missing tests:** ${missingTests.join("; ")}`] : []),
       ...(risks.length ? [`**Risks:** ${risks.join("; ")}`] : []),
       `\n${reviewInstruction}`,
     ].join("\n");
-  } catch {
-    throw new Error("Advisor returned an invalid review. No verdict was recorded.");
   }
 }

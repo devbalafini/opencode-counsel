@@ -1,6 +1,6 @@
 {
   "name": "opencode-counsel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Tool-free strategic advice and Git diff review for OpenCode V2",
   "license": "MIT",
   "type": "module",
@@ -36,6 +36,8 @@
     "@opencode/plugin": { "optional": true }
   },
   "overrides": {
+    "glob": "15.0.5",
+    "minimatch": "11.0.13",
     "tar": "8.1.9"
   },
   "devDependencies": {

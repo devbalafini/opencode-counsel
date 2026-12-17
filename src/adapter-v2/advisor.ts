@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin";
 import type { SessionMessageInfo, TokenUsageInfo } from "@opencode/client";
 import { Session } from "@opencode/schema/session";
+import { addAbortListener } from "node:events";
 import { parseModel } from "../core/config";
 import { clip, packContext } from "../core/context";
 import { ignorePaths, makeRedactor } from "../core/privacy";
@@ -21,7 +22,7 @@ type Client = {
     text: string; cost?: number; tokens?: TokenUsageInfo;
   }>;
   context(input: Parameters<Domain["context"]>[0], options: { signal: AbortSignal }): Promise<readonly SessionMessageInfo[]>;
-  remove(input: Parameters<Domain["remove"]>[0]): Promise<unknown>;
+  remove(input: Parameters<Domain["remove"]>[0], options: { signal: AbortSignal }): Promise<unknown>;
 };
 type Request = { kind: Exclude<Kind, "review">; question: string; context?: string }
   | { kind: "review"; review: ReviewInput; projectDirectory: string; authorize: ReviewPermission };
@@ -58,9 +59,10 @@ function charge(usage: Usage, cost?: number, tokens?: TokenUsageInfo): Usage {
   };
 }
 
-export function advisor(client: Client, configStore: ReturnType<typeof settings>, now = Date.now) {
+export function advisor(client: Client, configStore: ReturnType<typeof settings>, now = Date.now, cleanupTimeout = 5_000) {
   const sessions = new Map<string, { usage: Usage; abort: AbortController }>();
-  const children = new Map<string, { system: string; text: string; dispatched: boolean }>();
+  const children = new Map<string, { system: string; text: string; maxOutputTokens: number; dispatched: boolean }>();
+  const lifetime = new AbortController();
 
   function cleanup(sessionID: string) {
     const state = sessions.get(sessionID);
@@ -88,27 +90,44 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
     signal.throwIfAborted();
     if (children.has(sessionID)) throw new Error(guardMessage);
     const info = await client.get({ sessionID }, { signal });
+    signal.throwIfAborted();
     if (info.metadata?.[childMarker] === true) throw new Error(guardMessage);
     return info;
   }
 
+  async function removeChild(sessionID: string) {
+    const signal = AbortSignal.timeout(cleanupTimeout);
+    let cancel!: (reason: unknown) => void;
+    const aborted = new Promise<never>((_, reject) => { cancel = reject; });
+    using listener = addAbortListener(signal, () => cancel(signal.reason));
+    await Promise.race([client.remove({ sessionID }, { signal }), aborted]);
+  }
+
   async function run(sessionID: string, input: Request, toolSignal: AbortSignal): Promise<string> {
-    const { config } = configStore.read();
-    const info = await parent(sessionID, toolSignal);
-    const state = sessions.get(sessionID) ?? { usage: emptyUsage, abort: new AbortController() };
+    lifetime.signal.throwIfAborted();
+    toolSignal.throwIfAborted();
+    if (children.has(sessionID)) throw new Error(guardMessage);
+    const { config, blocked } = configStore.read();
+    if (blocked) throw new Error("Consultations are blocked by invalid Counsel settings. See `/advisor status`.");
+    const prior = sessions.get(sessionID);
+    const state = prior ?? { usage: emptyUsage, abort: new AbortController() };
     const isReview = input.kind === "review";
     state.usage = acquire(state.usage, config, isReview, now());
     sessions.set(sessionID, state);
-    const signal = AbortSignal.any([toolSignal, state.abort.signal]);
-    const directory = info.location.directory;
+    const signal = AbortSignal.any([toolSignal, state.abort.signal, lifetime.signal]);
     let success = false;
     let dispatched = false;
+    let admitted = false;
     try {
-      const redact = makeRedactor(config.redact, config.redactPatterns, config.redact ? dotenvValues(directory) : []);
       const preparation = AbortSignal.any([signal, AbortSignal.timeout(config.timeoutSeconds * 1_000)]);
+      const info = await parent(sessionID, preparation);
+      admitted = true;
+      const directory = info.location.directory;
+      const redact = makeRedactor(config.redact, config.redactPatterns, config.redact ? dotenvValues(directory) : []);
       const context = packContext(transcript(
         await client.context({ sessionID }, { signal: preparation }),
         ignorePaths(config.ignoreGlobs, isReview),
+        redact,
       ), config.transcriptCharBudget, redact);
       const data = isReview
         ? { focus: redact(input.review.focus ?? ""), notes: redact(input.review.notes ?? ""),
@@ -117,13 +136,18 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
       if ("diff" in data && !data.diff) throw new Error("No eligible Git changes in that scope. No advisor was called.");
       const text = JSON.stringify({ request: data, conversation: context });
       const system = systemPrompt(input.kind);
+      const maxOutputTokens = config.maxOutputTokens ?? (isReview ? 8_192 : 4_096);
       const failures: string[] = [];
       for (const model of config.advisorModels) {
         signal.throwIfAborted();
         if (config.maxCostPerSession !== undefined && state.usage.cost >= config.maxCostPerSession) break;
-        const ref = parseModel(model);
+        let ref: ReturnType<typeof parseModel>;
+        try { ref = parseModel(model); } catch {
+          failures.push(`${redact(model)}: invalid model ID; use provider/model`);
+          continue;
+        }
         const childID = Session.ID.create();
-        const attempt = { system, text, dispatched: false };
+        const attempt = { system, text, maxOutputTokens, dispatched: false };
         children.set(childID, attempt);
         const timeout = AbortSignal.timeout(config.timeoutSeconds * 1_000);
         const attemptSignal = AbortSignal.any([signal, timeout]);
@@ -137,17 +161,29 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
             permissions: [{ action: "*", resource: "*", effect: "deny" }],
           }, { signal: attemptSignal });
           if (child.id !== childID) {
-            await client.remove({ sessionID: child.id });
+            await removeChild(child.id);
             throw new Error("OpenCode did not honor the requested advisor session ID.");
           }
+          attemptSignal.throwIfAborted();
           // The generate hook supplies the payload without admitting a child session turn.
           const generated = await client.generate({ sessionID: childID, prompt: "Counsel consultation" }, { signal: attemptSignal });
           state.usage = charge(state.usage, generated.cost, generated.tokens);
           measured = true;
+          attemptSignal.throwIfAborted();
           if (!attempt.dispatched) throw new Error("Advisor-only request could not be verified.");
           const response = generated.text.trim();
-          if (!response) throw new Error("Advisor returned no text.");
-          reply = `**Advisor: ${redact(model)}**\n\n${isReview ? redact(formatReview(response)) : clip(redact(response), 8_000)}`;
+          const formatted = isReview ? formatReview(response) : clip(redact(response), 8_000);
+          // The transient API has no finish reason. A valid parsed review can be used even at the limit.
+          const output = generated.tokens?.output ?? 0;
+          const used = output + (generated.tokens?.reasoning ?? 0);
+          const truncated = formatted ? !isReview && output >= maxOutputTokens : used >= maxOutputTokens;
+          if (formatted && !truncated) {
+            reply = `**Advisor: ${redact(model)}**\n\n${isReview ? redact(formatted) : formatted}`;
+          } else {
+            const problem = truncated ? "output appears truncated; raise maxOutputTokens"
+              : !response ? "returned no text; try raising maxOutputTokens for reasoning models" : "returned an invalid review";
+            failures.push(`${redact(model)}: ${problem}`);
+          }
         } catch (error) {
           signal.throwIfAborted();
           const retry = timeout.aborted ? "timeout" : failure(error);
@@ -167,7 +203,7 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
           }
           // An aborted create may have persisted the supplied ID before returning.
           try {
-            await client.remove({ sessionID: childID });
+            await removeChild(childID);
             children.delete(childID);
           } catch (error) {
             const failure = error as { status?: number; _tag?: string; name?: string } | undefined;
@@ -189,9 +225,12 @@ export function advisor(client: Client, configStore: ReturnType<typeof settings>
       throw new Error(`No advisor response (${failures.join("; ") || "cost budget exhausted"}). ${failureHelp}`);
     } finally {
       state.usage = settle(state.usage, isReview, success, dispatched ? now() : undefined);
-      if (state.abort.signal.aborted) sessions.delete(sessionID);
+      if (state.abort.signal.aborted || (!prior && !admitted)) sessions.delete(sessionID);
     }
   }
 
-  return { run, status, parent, children, cleanup, dispose: () => { for (const id of sessions.keys()) cleanup(id); } };
+  return { run, status, parent, children, cleanup, dispose() {
+    lifetime.abort();
+    for (const id of sessions.keys()) cleanup(id);
+  } };
 }

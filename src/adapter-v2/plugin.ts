@@ -39,7 +39,7 @@ export default Plugin.define({
       event.tools = {};
       event.system = [{ type: "text", text: child.system }];
       event.messages = [{ role: "user", content: [{ type: "text", text: child.text }] }];
-      event.options.maxTokens = 4_096;
+      event.options.maxTokens = child.maxOutputTokens;
       child.dispatched = true;
     });
     await ctx.session.hook("context", (event) => {

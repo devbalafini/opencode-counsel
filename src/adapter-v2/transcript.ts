@@ -5,6 +5,9 @@ export const counselTools = new Set(["ask_advisor", "advisor_review", "advisor_s
 const pathPattern = /(?:^|[\s"'`(=:])((?:[^\s"'`():=<>]+[\\/])?[^\s"'`():=<>]+)/g;
 
 function touchesIgnored(text: string, ignored: (path: string) => boolean) {
+  for (const match of text.matchAll(/"([^"\r\n]+)"|'([^'\r\n]+)'/g)) {
+    if (ignored((match[1] ?? match[2])!)) return true;
+  }
   for (const match of text.matchAll(pathPattern)) {
     if (ignored(match[1] ?? "")) return true;
   }
@@ -15,7 +18,8 @@ function touchesIgnored(text: string, ignored: (path: string) => boolean) {
   return false;
 }
 
-export function transcript(messages: readonly SessionMessageInfo[], ignored: (path: string) => boolean): Entry[] {
+export function transcript(messages: readonly SessionMessageInfo[], ignored: (path: string) => boolean,
+  redact: (text: string) => string = String): Entry[] {
   const entries: Entry[] = [];
   for (const message of messages) {
     if (message.type === "user") {
@@ -39,11 +43,14 @@ export function transcript(messages: readonly SessionMessageInfo[], ignored: (pa
         if (state.status !== "completed" && state.status !== "error") continue;
         const paths = [state.input.path, state.input.filePath, state.input.file_path, state.input.workdir];
         if (paths.some((path) => typeof path === "string" && ignored(path))) continue;
-        const input = JSON.stringify(state.input);
-        if (touchesIgnored(input.replace(/\\\\/g, "/"), ignored)) continue;
+        const command = state.input.command;
+        if (typeof command === "string" && touchesIgnored(command, ignored)) continue;
+        const rawInput = JSON.stringify(state.input);
+        if (touchesIgnored(rawInput.replace(/\\\\/g, "/"), ignored)) continue;
         const output = state.content?.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n") ?? "";
         const error = state.status === "error" ? state.error.message : "";
         if (touchesIgnored(output, ignored) || (error && touchesIgnored(error, ignored))) continue;
+        const input = JSON.stringify(state.input, (_, value: unknown) => typeof value === "string" ? redact(value) : value);
         if (/^(?:todo_?write|plan_?(?:update|write)|update_plan)$/.test(part.name) && state.status === "completed") {
           entries.push({ role: "plan", text: input });
         }

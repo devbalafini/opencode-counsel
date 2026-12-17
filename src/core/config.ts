@@ -23,6 +23,7 @@ export const configSchema = z.strictObject({
   maxReviewsPerSession: integer(0, 10_000, 10),
   cooldownSeconds: integer(0, 86_400, 5),
   timeoutSeconds: integer(1, 3_600, 90),
+  maxOutputTokens: z.int().min(1).max(128_000).optional(),
   transcriptCharBudget: integer(256, 1_000_000, 24_000),
   diffCharBudget: integer(128, 1_000_000, 60_000),
   perFileDiffCharBudget: integer(128, 1_000_000, 12_000),

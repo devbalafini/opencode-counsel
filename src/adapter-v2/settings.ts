@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { parseModel, resolveConfig } from "../core/config";
+import { isSecretEnvValue } from "../core/privacy";
 
 export function settings(directory: string, options: unknown) {
   let primary: string | undefined;
@@ -12,6 +13,8 @@ export function settings(directory: string, options: unknown) {
     join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "counsel.json"),
     join(directory, ".opencode", "counsel.json"),
   ];
+  const pluginOptions = { source: "OpenCode plugin options", value: options ?? {} };
+  const optionWarnings = resolveConfig([pluginOptions]).warnings;
   const lastValid = new Map<string, unknown>();
   function read() {
     const warnings: string[] = [];
@@ -38,7 +41,9 @@ export function settings(directory: string, options: unknown) {
       unreadable = true;
       return [];
     });
-    const layers = [...files, { source: "OpenCode plugin options", value: options }];
+    warnings.push(...optionWarnings);
+    const blocked = unreadable || optionWarnings.length > 0;
+    const layers = optionWarnings.length ? files : [...files, pluginOptions];
     if (disabled !== undefined) layers.push({ source: "/advisor", value: { disabled } });
     const loaded = resolveConfig(layers);
     for (const [source, model] of [["/advisor", primary], ["COUNSEL_ADVISOR_MODEL", process.env.COUNSEL_ADVISOR_MODEL]] as const) {
@@ -51,14 +56,14 @@ export function settings(directory: string, options: unknown) {
       loaded.sources.set("advisorModels", source);
     }
     loaded.warnings.unshift(...warnings);
-    if (unreadable) {
+    if (blocked) {
       loaded.config.disabled = true;
-      loaded.warnings.push("Consultations are blocked until the invalid settings file is corrected or removed.");
+      loaded.warnings.push("Consultations are blocked until the invalid Counsel settings are corrected or removed.");
     }
     const message = loaded.warnings.join("\n");
     if (message && message !== lastWarnings) console.warn(`opencode-counsel:\n${message}`);
     lastWarnings = message;
-    return loaded;
+    return { ...loaded, blocked };
   }
   return {
     read,
@@ -82,7 +87,8 @@ export function dotenvValues(directory: string): string[] {
       const path = join(directory, name);
       const stat = lstatSync(path);
       if (!stat.isFile() || stat.size > 65_536) return [];
-      return Object.values(parseEnv(readFileSync(path, "utf8"))).filter((value): value is string => typeof value === "string");
+      return Object.entries(parseEnv(readFileSync(path, "utf8")))
+        .flatMap(([name, value]) => typeof value === "string" && isSecretEnvValue(name, value) ? [value] : []);
     } catch { return []; }
   });
 }
